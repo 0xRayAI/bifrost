@@ -13,8 +13,9 @@ const APP = path.join(ROOT, 'server.mjs');
 const REPO = 'example-org/app';
 const OLD = '1111111111111111111111111111111111111111';
 const NEW = '2222222222222222222222222222222222222222';
-const REVIEW_AT = '2026-11-18T15:00:00-06:00';
-const LATER = '2026-11-19T15:00:00-06:00';
+// A save drops a line older than seven days. These stamps stay inside that window.
+const REVIEW_AT = new Date(Date.now() - 2 * 86400000).toISOString();
+const LATER = new Date(Date.now() - 86400000).toISOString();
 
 function start(data, extra) {
   const child = spawn(process.execPath, [APP], {
