@@ -3,13 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chicagoDay, chicagoStamp } from './chicago-stamp.mjs';
+import { preserveCardFields } from './card-fields.mjs';
 
 export const KINDS = ['events', 'cards', 'inbox', 'nudges', 'acks', 'activity'];
 const CAP = 300;
 const DROP = /body|text|message|secret|token|password|authorization/i;
 const FIELDS = {
   events: ['t_ct', 'from', 'to', 'kind', 'direction', 'label', 'source', 'src_file', 'repo', 'number', 'credit', 'status', 'sha', 'actor', 'author', 'merged_by', 'app', 'note'],
-  cards: ['key', 'repo', 'number', 'title', 'url', 'owner', 'stage', 'state', 'kind', 'verb', 'merged_by', 'labels', 'agents', 'pinned', 'section', 'stall', 'nudge', 'last_beat_t', 'packet_ok', 'raci_missing', 'waiting', 'packet', 'hold', 'beats', 't_ct', 'updated_ct'],
+  cards: ['key', 'repo', 'number', 'title', 'url', 'owner', 'stage', 'state', 'kind', 'verb', 'merged_by', 'labels', 'agents', 'pinned', 'section', 'stall', 'nudge', 'last_beat_t', 'packet_ok', 'raci_missing', 'waiting', 'packet', 'hold', 'beats', 'lane', 'handoff_to', 't_ct', 'updated_ct'],
   inbox: ['t_ct', 'seat', 'type', 'repo', 'number', 'sha', 'title', 'url', 'reason'],
   nudges: ['kind', 't', 't_ct', 'card', 'repo', 'number', 'title', 'url', 'stage', 'level', 'seat', 'via', 'beat_t', 'closed_at', 'about'],
   acks: ['seat', 'line', 't_ct', 'review', 'settled'],
@@ -289,7 +290,8 @@ export function mergeCardRow(prev, row) {
   if (!row) return prev;
   const opened = earlierStamp(prev.t_ct, row.t_ct);
   const base = stampMs(row) >= stampMs(prev) ? row : prev;
-  return { ...base, t_ct: opened || base.t_ct };
+  const other = base === row ? prev : row;
+  return preserveCardFields(other, { ...base, t_ct: opened || base.t_ct });
 }
 
 export function foldCardRows(rows) {
