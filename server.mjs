@@ -4075,7 +4075,7 @@ function activityEvent(line, opts) {
   const to = prompt ? (line.to || line.seat) : (line.to || (line.agent ? 'cloud' : 'Bifrost'));
   const note = prompt && typeof line.note === 'string' ? line.note : '';
   const extra = prompt ? '' : (line.tag ? ' · ' + line.tag : '');
-  const label = prompt ? `${from} → ${to}${note ? ': ' + note : ''}` : `${line.seat} ${line.kind} ${line.action}${extra}`;
+  const label = prompt ? `${from} → ${to}${line.room ? ' · ' + line.room : ''}${note ? ': ' + note : ''}` : `${line.seat} ${line.kind} ${line.action}${extra}`;
   const ref = mentionedCard([line.tag, line.note, line.pr].filter(part => typeof part === 'string').join('\n'));
   const ev = { id: `act:${line.id}`, t_ct: ctOffset(line.t_ct), from, to, kind: `seat_${line.kind}`, direction: 'internal',
     label, src_file: 'activity', repo: ref ? ref.repo : null };
