@@ -7,6 +7,7 @@
 import path from 'node:path';
 
 export const PLAN_TITLE = 'plan next wave';
+export const NEXT_SEED_WAVE = 'next-seed';
 export const PLAN_FLAG = 'nothing carded';
 export const DEFAULT_WINDOW = '0 9 * * 1';
 export const BURN_QUIET = 0.75;
@@ -188,8 +189,19 @@ function findCard(wanted, cards) {
   }) || null;
 }
 
-/** 'closed' when every real seeded card is on the board and closed or merged. A card with no GitHub number is closed. Missing real cards stay open. */
-export function waveStatus(wave, cards) {
+function knownSettled(wanted, cards, opts = {}) {
+  const found = findCard(wanted, cards);
+  if (found && cardClosed(found)) return true;
+  if (found) return false;
+  const prior = Array.isArray(opts.prior) ? opts.prior : [];
+  const prev = findCard(wanted, prior);
+  if (prev && cardClosed(prev)) return true;
+  if (typeof opts.closed === 'function' && opts.closed(wanted)) return true;
+  return false;
+}
+
+/** 'closed' when every real seeded card is closed or merged, including cards that left the board after closing. A card with no GitHub number is closed. Missing unknown cards stay open. */
+export function waveStatus(wave, cards, opts = {}) {
   if (!wave.cards.length) return 'open';
   const real = wave.cards.filter((wanted) => !isSyntheticCard(wanted));
   if (!real.length) return 'closed';
@@ -197,7 +209,11 @@ export function waveStatus(wave, cards) {
   let open = false;
   for (const wanted of real) {
     const card = findCard(wanted, cards);
-    if (!card) { missing = true; continue; }
+    if (!card) {
+      if (knownSettled(wanted, cards, opts)) continue;
+      missing = true;
+      continue;
+    }
     if (!cardClosed(card)) open = true;
   }
   if (open) return 'live';
@@ -205,9 +221,9 @@ export function waveStatus(wave, cards) {
   return 'closed';
 }
 
-export function rankedBacklog(seed, cards) {
+export function rankedBacklog(seed, cards, opts = {}) {
   return seedWaves(seed)
-    .filter((wave) => waveStatus(wave, cards) !== 'closed')
+    .filter((wave) => waveStatus(wave, cards, opts) !== 'closed')
     .map((wave) => ({
       rank: wave.rank,
       wave: wave.id,
@@ -216,12 +232,12 @@ export function rankedBacklog(seed, cards) {
     }));
 }
 
-export function nextWave(seed, cards) {
-  return rankedBacklog(seed, cards)[0] || null;
+export function nextWave(seed, cards, opts = {}) {
+  return rankedBacklog(seed, cards, opts)[0] || null;
 }
 
-function realWaveClosed(seed, cards) {
-  return seedWaves(seed).some((wave) => wave.cards.some((wanted) => !isSyntheticCard(wanted)) && waveStatus(wave, cards) === 'closed');
+function realWaveClosed(seed, cards, opts = {}) {
+  return seedWaves(seed).some((wave) => wave.cards.some((wanted) => !isSyntheticCard(wanted)) && waveStatus(wave, cards, opts) === 'closed');
 }
 
 function closeSynthetic(card) {
@@ -278,12 +294,11 @@ export function postedCards(seed, opts = {}) {
   return all.filter((card) => card.wave === next.wave && !isSyntheticCard(card) && !cardClosed(card));
 }
 
-function planFrom(seed, cards, coord, now, window) {
-  if (!realWaveClosed(seed, cards)) return null;
-  const next = nextWave(seed, cards);
-  if (!next) return null;
-  const backlog = [next];
-  const line = `${next.rank}. ${next.wave} ${next.title}`;
+function planFrom(seed, cards, coord, now, window, opts = {}) {
+  if (!realWaveClosed(seed, cards, opts)) return null;
+  const next = nextWave(seed, cards, opts);
+  const backlog = next ? [next] : [];
+  const line = next ? `${next.rank}. ${next.wave} ${next.title}` : 'write the next seed';
   const seen = cards.map(cardKey).filter((key) => key && key !== 'plan:next-wave');
   const due = nextChicagoCron(window, now);
   return {
@@ -294,7 +309,7 @@ function planFrom(seed, cards, coord, now, window) {
     owner: coord || 'coord',
     stage: 'open',
     state: 'live',
-    wave: next.wave,
+    wave: next ? next.wave : NEXT_SEED_WAVE,
     rank: 0,
     raised_at: now,
     due_at: due,
@@ -305,7 +320,7 @@ function planFrom(seed, cards, coord, now, window) {
       goal: PLAN_TITLE,
       constraints: line.slice(0, 200),
       path: 'house/bifrost-waves.json',
-      acceptance: 'the next wave is carded',
+      acceptance: next ? 'the next wave is carded' : 'write the next seed',
       evidence: '',
       'next owner': coord || 'coord',
       escalate: 'tripwire',
@@ -331,6 +346,7 @@ function refreshPlan(card, fresh, now, nudgeMs) {
     flag: card.flag || '',
     beats: Array.isArray(card.beats) ? card.beats : [],
     seen: Array.isArray(card.seen) ? card.seen : fresh.seen,
+    replanned: card.replanned || fresh.replanned,
   };
 }
 
@@ -687,9 +703,9 @@ export function retainSeedCards(collector, prior, seedCards, closed) {
   return base;
 }
 
-function oneWave(list, seed) {
+function oneWave(list, seed, opts = {}) {
   const kept = list.filter((card) => isPlanCard(card) || !isSyntheticCard(card));
-  const next = nextWave(seed, kept);
+  const next = nextWave(seed, kept, opts);
   const id = next ? next.wave : '';
   return kept.filter((card) => {
     if (isPlanCard(card) || !card.wave) return true;
@@ -705,16 +721,18 @@ export function scheduleWaves(incoming, seed, opts = {}) {
   const nudgeMs = opts.nudgeMs > 0 ? opts.nudgeMs : 60 * 60000;
   const expireMs = opts.expireMs > 0 ? opts.expireMs : PLAN_EXPIRE_MS;
   const quiet = burnQuiet(opts.weeklyBurn);
+  const statusOpts = { prior: opts.prior, closed: opts.closed };
   const list = oneWave(
     retainSeedCards(incoming, opts.prior, [], opts.closed).filter((card) => {
       if (!isPlanCard(card) || !cardClosed(card)) return true;
       return card.flag === 'expired';
     }),
     seed,
+    statusOpts,
   );
   const openPlan = list.find((card) => isPlanCard(card) && !cardClosed(card));
   const expiredPlan = list.find((card) => isPlanCard(card) && card.flag === 'expired');
-  const fresh = quiet ? null : planFrom(seed, list, coord, now, window);
+  const fresh = quiet ? null : planFrom(seed, list, coord, now, window, statusOpts);
   let cards = list;
   if (fresh && openPlan) {
     cards = list.map((card) => {
@@ -724,7 +742,13 @@ export function scheduleWaves(incoming, seed, opts = {}) {
       return { ...refreshed, raised_at: now, state: 'live', stage: 'open', flag: '' };
     });
   } else if (fresh && expiredPlan && waveOf(expiredPlan) === waveOf(fresh)) {
-    cards = list;
+    // A named next wave is not raised again after expiry. A used-up seed may
+    // raise one fresh "write the next seed" card after the first expiry.
+    if (waveOf(fresh) === NEXT_SEED_WAVE && !expiredPlan.replanned) {
+      cards = list.map((card) => (isPlanCard(card) ? { ...fresh, replanned: true } : card));
+    } else {
+      cards = list;
+    }
   } else if (fresh && expiredPlan) {
     cards = list.map((card) => (isPlanCard(card) ? fresh : card));
   } else if (fresh) {
@@ -781,6 +805,8 @@ export function acceptWaveCards(incoming, existing, opts = {}) {
 /** House file first (OP-PROC). The bundled copy beside the server is what the image can read. */
 export function resolveWaveSeed(appDir, env = {}, exists = () => false) {
   if (env.BIFROST_WAVE_SEED) return env.BIFROST_WAVE_SEED;
+  const shipped = path.join(appDir, 'house', 'bifrost-waves.json');
+  if (exists(shipped)) return shipped;
   const house = path.join(appDir, '..', '..', '..', 'house', 'bifrost-waves.json');
   if (exists(house)) return house;
   return path.join(appDir, 'bifrost-waves.json');
