@@ -24,7 +24,7 @@ The page reads `GET /live-events.json`. Production numbers below are the feed at
 | cloud `finished`/`failed`/`stale` and the PR is merged or closed | `cloud_agents[].card` | `laneBucket` | done | out of Open | finished rows sat in the open cloud group | PASS |
 | cloud finished and the PR is still open | same | `laneBucket` → `review` | “in review” | not in Open waiting | same | PASS |
 | empty seat group | `L.boardGroups` | skip when every bucket is empty | no `.wgroup` with nothing under it | no empty header | empty headers existed | PASS |
-| group | card bucket, else seat, else `lane` | default `status`. `#cardGroup` stores `bifrost-card-group` `agent`; `#cardLane` stores `lane` | `.wgroup` is the status. By agent, `.wgroup` is the seat and `.wsub` is the status. By lane, `.wgroup` is the lane and the status columns stay underneath | status on first load. By agent and By lane sit next to each other and do not replace the dev columns | seat groups were the only layout | PASS `tests/card-lane.test.mjs` |
+| group | card bucket, else seat, else `lane` | default `status`. `#cardGroup` stores `bifrost-card-group` `agent`; `#cardLane` stores `lane` | `.wgroup` is the status. By agent, `.wgroup` is the seat and `.wsub` is the status. By lane, `.wgroup` is the lane and the status columns stay underneath. A card's lane defaults from the optional owner map in `collector/card-lanes.json` (or `CARD_LANES_FILE`), else `product` | status on first load. By agent and By lane sit next to each other and do not replace the dev columns | seat groups were the only layout | PASS `tests/card-lane.test.mjs` |
 
 ## Recent changes and history
 

@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves } from './wave-schedule.mjs';
-import { applyCardFields } from './card-fields.mjs';
+import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
 import { configureWorkTrack, acceptCursorWebhook, appendWake, applyCloudOwners, boardCloudAgents, canonSeatToken, cloudIdsAlias, cloudTurnId, deriveTrackFromDir, displaySeat, isPacket, loadSeatAgentMap, openCloudTurns, readJsonl, readWakeRows, safePrUrl, seatForAgentId, stampCloudMesh, stampCriticCloud, stampWorkCards, activityKeepsNudge, mentionedCard, toToken } from './worktrack.mjs';
 import { wakeConfig, createWakeState, classifyBatch, gateLine, recordFlush, releaseDue, releaseForTurn, publicStats, fullStats, restoreWakeBook, viewLine, defaultIssueSeat, actorSeat, dumpBreaker, restoreBreaker, loadWoken, dumpWoken, nextLineNudge, releaseWaking, escalateTarget, pickLiveSeat, wakeUnreachable } from './wake-gate.mjs';
@@ -58,6 +58,8 @@ function siteConfig(env, dir) {
   return { public: pub, name, title };
 }
 const SITE = siteConfig(process.env, path.join(path.dirname(fileURLToPath(import.meta.url)), 'collector'));
+// Owner-to-lane defaults for cards: collector/card-lanes.json or CARD_LANES_FILE (card-fields.mjs). None means product.
+const LANE_OWNERS = loadLaneOwners({ env: process.env, root: path.dirname(fileURLToPath(import.meta.url)) });
 const PUBLIC = SITE.public;
 const MESH_PASSWORD = process.env.MESH_PASSWORD || '';
 const SESSION_SECRET = process.env.SESSION_SECRET || '';
@@ -2433,7 +2435,7 @@ function cardsView(list = bfCards) {   // cards with their nudges as distinct nu
     const flags = Array.isArray(card.flags) ? card.flags.filter(f => f !== 'handoff missing') : [];
     flags.push('handoff missing');
     return { ...card, flags, handoff: 'missing' };
-  }).map(applyCardFields);
+  }).map(card => applyCardFields(card, LANE_OWNERS));
 }
 const cardSeats = c => [seatIdOf(c.owner), seatIdOf((c.packet || {})['next owner']), seatIdOf(c.nudge_to)].filter(Boolean);
 const boxStale = (now = Date.now()) => now - (SRCS.box.at || STARTED) > BOX_STALE_MS;
