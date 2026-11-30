@@ -160,7 +160,9 @@
     if (kind === 'deploy' || kind === 'deploy_fail') return ['GitHub', own(SATS, 'Railway') ? 'Railway' : 'GitHub'];
     src = drawnNode(src, 'GitHub');
     dst = drawnNode(dst, 'GitHub');
-    if (src === dst) dst = src !== 'GitHub' && own(SATS, 'GitHub') ? 'GitHub' : (own(SATS, 'Railway') ? 'Railway' : src);
+    /* A loop on a drawn node stays a ring on that node. Stretching it onto
+       GitHub hid seat prompts (to=seat) and board-directed turns retargeted
+       onto the posting seat. A collapse that is already GitHub stays there. */
     return [src, dst];
   }
 
