@@ -1689,10 +1689,24 @@ function dotsFleet(fleet, now = Date.now()) {   // Assistant node state, merged 
 // cards: the collector waveboard, plus one card per accepted source item. A collector pass replaces only the wave cards.
 let waveCards = []; let bfCards = []; let seedHold = []; let nudges = []; let waveSig = ''; let boardSig = '';
 let WAVE_SEED = { waves: [] };
+let WAVE_SEED_INFO = { source: '', file: '', sha256: '', waves: 0 };
+
+function stampWaveSeed(file, seed, env = process.env) {
+  const waves = Array.isArray(seed && seed.waves) ? seed.waves.length : 0;
+  let sha = '';
+  try {
+    if (file && fs.existsSync(file)) sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16);
+  } catch { /* stamp stays empty */ }
+  let source = 'bundled';
+  if (env && env.BIFROST_WAVE_SEED) source = 'env';
+  else if (String(file || '').includes(`${path.sep}house${path.sep}`) || String(file || '').endsWith(`${path.sep}house/bifrost-waves.json`.replaceAll('/', path.sep))) source = 'house';
+  WAVE_SEED_INFO = { source, file: path.basename(String(file || '')) || '', sha256: sha, waves };
+}
 try {
   const seedPath = resolveWaveSeed(path.dirname(fileURLToPath(import.meta.url)), process.env, (file) => fs.existsSync(file));
   const seed = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
   if (seed && Array.isArray(seed.waves)) WAVE_SEED = seed;
+  stampWaveSeed(seedPath, WAVE_SEED);
 } catch { /* a fleet with no seed file does not schedule waves */ }
 try {
   const held = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'wave-seed.json'), 'utf8'));
@@ -3656,7 +3670,7 @@ function healthBody() {   // public: counts, times, ages (s), version, sha, and 
     cards_behind: behind, stale_status: staleStatus,
     last_tick: passAt ? new Date(passAt).toISOString() : null, stalled,
     history_ready: historyState.ready, history_redis: historyState.redis, history_cards: historyState.cards,
-    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges };
+    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO };
   if (SEAT_IDS.includes('arch1')) {
     body.arch1_launch = arch1Launch.health();
     body.arch1_inbox = arch1InboxDepth();
@@ -4893,6 +4907,7 @@ async function handle(req, res) {
     if (!d || !Array.isArray(d.waves)) return json(req, res, 400, { error: 'waves array required' });
     const now = Date.now();
     WAVE_SEED = d;
+    WAVE_SEED_INFO = { source: 'apply', file: '', sha256: crypto.createHash('sha256').update(JSON.stringify(d)).digest('hex').slice(0, 16), waves: d.waves.length };
     seedHold = postedCards(d, { now, coord: cosSeat() });
     bfWrite('wave-seed.json', JSON.stringify({ updated_ct: new Date(now).toISOString(), cards: seedHold }));
     publishBoard(new Date(now).toISOString());
