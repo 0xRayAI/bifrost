@@ -26,3 +26,5 @@ curl -fsS "$BOARD/healthz" | jq -c .seats
 ```
 
 Compare that array to the fleet. `arch1_launch` and `arch1_inbox` are on the body only when `arch1` is one of those ids.
+
+`version` is this package's version. `sha` is `RAILWAY_GIT_COMMIT_SHA` when that value is 7 to 64 hex characters, and an empty string otherwise. Neither field changes `ok`.

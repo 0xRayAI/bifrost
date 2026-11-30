@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 1.0.1 — 2026-11-30
+
+- `/healthz` reports `version` from this package and `sha` from `RAILWAY_GIT_COMMIT_SHA`. A value that is not 7 to 64 hex characters is an empty string. xray#1247
 - The header mark follows dark and light. A fleet can pass `logoDark` and `logoLight`.
 - The date above the mesh is gone. The clock under the mesh stays.
 - The legend shows a work dot, a person circle, and a link square.

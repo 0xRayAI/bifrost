@@ -199,3 +199,31 @@ test('a paused wake reports disabled, an old fail reports stale, and a bare http
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 });
+
+test('healthz names the package version and the build sha', async () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-health-'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(APP, 'package.json'), 'utf8'));
+  const sha = 'a'.repeat(40);
+  const srv = start(data, { BIFROST_GIT_SHA: sha });
+  try {
+    await srv.ready;
+    const body = await (await fetch(srv.base + '/healthz')).json();
+    assert.equal(body.version, pkg.version);
+    assert.equal(body.sha, sha);
+  } finally {
+    await stop(srv.child);
+    fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  }
+
+  const badDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-health-'));
+  const bad = start(badDir, { BIFROST_GIT_SHA: 'not-a-sha' });
+  try {
+    await bad.ready;
+    const body = await (await fetch(bad.base + '/healthz')).json();
+    assert.equal(body.version, pkg.version);
+    assert.equal(body.sha, '');
+  } finally {
+    await stop(bad.child);
+    fs.rmSync(badDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  }
+});
