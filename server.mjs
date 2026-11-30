@@ -3621,7 +3621,21 @@ function unreadableRepos() {
   if (Array.isArray(fromFeed)) for (const r of fromFeed) if (typeof r === 'string' && r) names.add(r);
   return [...names].map(repoTag).sort((a, b) => a.localeCompare(b));
 }
-function healthBody() {   // public: counts, times, ages (s) and wake states; no urls or keys. Unreadable repos are listed.
+const BOARD_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+    return typeof pkg.version === 'string' ? pkg.version : '';
+  } catch {
+    return '';
+  }
+})();
+
+function boardSha(env = process.env) {
+  const raw = String(env.RAILWAY_GIT_COMMIT_SHA || env.BIFROST_GIT_SHA || '').trim();
+  return /^[0-9a-f]{7,64}$/i.test(raw) ? raw.toLowerCase() : '';
+}
+
+function healthBody() {   // public: counts, times, ages (s), version, sha, and wake states; no urls or keys. Unreadable repos are listed.
   const now = Date.now();
   const at = collector.repos.map(r => repoSeen.get(r)?.last_collected).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
   const cardAge = ageS(cardsAt), dataAge = ageS(githubDataAt);
@@ -3635,7 +3649,7 @@ function healthBody() {   // public: counts, times, ages (s) and wake states; no
   const ok = !quiet && !behind;
   const staleStatus = Number(SRCS.github.header && SRCS.github.header.stale_status) || 0;
   const unread = unreadableRepos();
-  const body = { ok, mode: PUBLIC ? 'public' : 'gated', collector: collector.pid ? 'running' : 'stopped', repos: collector.repos.length, repos_unreadable: unread.length, unreadable_repos: unread,
+  const body = { ok, version: BOARD_VERSION, sha: boardSha(), mode: PUBLIC ? 'public' : 'gated', collector: collector.pid ? 'running' : 'stopped', repos: collector.repos.length, repos_unreadable: unread.length, unreadable_repos: unread,
     oldest_collected: at.length === collector.repos.length ? at[0] || null : null, newest_collected: at.at(-1) || null,
     feed_quiet: quiet, box_age: ageS(SRCS.box.at), box_informational: true, collector_age: ageS(passAt), card_age: cardAge, data_age: dataAge,
     card_stale_s: CARD_STALE_S, data_stale_s: DATA_STALE_S, board: boardWord(),
