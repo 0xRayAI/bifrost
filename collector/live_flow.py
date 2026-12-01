@@ -32,6 +32,66 @@ COLLAPSE = {DEV: USM, APP: USM, "labtest": USM, "QaOne": "QA", "QaTwo": "QA", CI
 TAG = {DEV: "dev", "labtest": "labtest", APP: "prod", "QaOne": "qa-one", "QaTwo": "qa-two"}
 
 
+def facts_from_collector(repo, col, node):
+    """The hop index for one repo. The collector object itself does not stay resident."""
+    author, sha_pr, sha_author = {}, {}, {}
+    for n, p in (col.st.get("prs") or {}).items():
+        if not isinstance(p, dict):
+            continue
+        try:
+            num = int(n)
+        except (TypeError, ValueError):
+            continue
+        if p.get("author"):
+            author[(repo, num)] = node(p["author"])
+        if p.get("head"):
+            sha_pr.setdefault((repo, p["head"]), num)
+    for e in col.ev.values():
+        if e.get("kind") == "pr_commit" and e.get("sha") and e.get("number"):
+            sha_pr.setdefault((repo, e["sha"]), e["number"])
+        elif e.get("kind") == "commit" and e.get("author"):
+            sha_author[(repo, e["sha"])] = node(e["author"])
+    bs = col.st.get("branch_shas") or {}
+    main = set(bs.get("main", {})) - set(bs.get("develop", {}))
+    gaps = col.st.get("gaps") or {}
+    return {
+        "repo": repo,
+        "author": author,
+        "sha_pr": sha_pr,
+        "main": main,
+        "sha_author": sha_author,
+        "gaps": gaps if isinstance(gaps, dict) else {},
+        "unreadable": bool(getattr(col, "unreadable", None)),
+    }
+
+
+def dump_facts(facts):
+    """JSON shape. Tuple keys cannot ride in a slice file."""
+    return {
+        "repo": facts.get("repo"),
+        "author": [[repo, num, name] for (repo, num), name in (facts.get("author") or {}).items()],
+        "sha_pr": [[repo, sha, num] for (repo, sha), num in (facts.get("sha_pr") or {}).items()],
+        "main": list(facts.get("main") or ()),
+        "sha_author": [[repo, sha, name] for (repo, sha), name in (facts.get("sha_author") or {}).items()],
+        "gaps": facts.get("gaps") or {},
+        "unreadable": bool(facts.get("unreadable")),
+    }
+
+
+def load_facts(raw):
+    if not isinstance(raw, dict):
+        return {"repo": "", "author": {}, "sha_pr": {}, "main": set(), "sha_author": {}, "gaps": {}, "unreadable": False}
+    return {
+        "repo": raw.get("repo") or "",
+        "author": {(repo, int(num)): name for repo, num, name in raw.get("author") or []},
+        "sha_pr": {(repo, sha): int(num) for repo, sha, num in raw.get("sha_pr") or []},
+        "main": set(raw.get("main") or ()),
+        "sha_author": {(repo, sha): name for repo, sha, name in raw.get("sha_author") or []},
+        "gaps": raw.get("gaps") if isinstance(raw.get("gaps"), dict) else {},
+        "unreadable": bool(raw.get("unreadable")),
+    }
+
+
 class Flow:
     def __init__(self, collectors, node):
         self.node = node
@@ -40,18 +100,30 @@ class Flow:
         self.main = {}      # repo -> set(shas on main)
         self.sha_author = {}
         for repo, col in collectors.items():
-            for n, p in col.st.get("prs", {}).items():
-                if p.get("author"):
-                    self.author[(repo, int(n))] = node(p["author"])
-                if p.get("head"):
-                    self.sha_pr.setdefault((repo, p["head"]), int(n))
-            bs = col.st.get("branch_shas", {})   # main-only SHAs (main shares develop's history)
-            self.main[repo] = set(bs.get("main", {})) - set(bs.get("develop", {}))
-            for e in col.ev.values():
-                if e["kind"] == "pr_commit" and e.get("sha") and e.get("number"):
-                    self.sha_pr.setdefault((repo, e["sha"]), e["number"])
-                elif e["kind"] == "commit" and e.get("author"):
-                    self.sha_author[(repo, e["sha"])] = node(e["author"])
+            self.add_facts(facts_from_collector(repo, col, node))
+
+    @classmethod
+    def from_facts(cls, facts, node):
+        self = cls.__new__(cls)
+        self.node = node
+        self.author = {}
+        self.sha_pr = {}
+        self.main = {}
+        self.sha_author = {}
+        for one in facts or []:
+            self.add_facts(one)
+        return self
+
+    def add_facts(self, facts):
+        if not facts:
+            return
+        self.author.update(facts.get("author") or {})
+        for key, num in (facts.get("sha_pr") or {}).items():
+            self.sha_pr.setdefault(key, num)
+        repo = facts.get("repo")
+        if repo:
+            self.main[repo] = set(facts.get("main") or ())
+        self.sha_author.update(facts.get("sha_author") or {})
 
     def host(self, repo, sha=None, base=None):
         if base:
