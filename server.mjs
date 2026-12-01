@@ -40,6 +40,7 @@ import { idsToAck, idsToAckOnClose } from './ci-clear.mjs';
 import { stationDue } from './station-tick.mjs';
 import { loadFleetFace } from './fleet-face.mjs';
 import { liveLine, backlogOf, nudgeTargets, markShed, settleShed, shedTtlMs, staleSweepIds, stillPostponed } from './inbox-queue.mjs';
+import { feedCap, newestEvents } from './feed-read-worker.mjs';
 const CI_NODES = loadCiNodes();
 const batch = createBatch();
 
@@ -3378,7 +3379,7 @@ async function startCollector() {
   if (assign) env.GH_ASSIGN_TOKEN = assign;
   if (process.env.GITHUB_HOLD_LABEL) env.GITHUB_HOLD_LABEL = process.env.GITHUB_HOLD_LABEL;
   if (process.env.NO_NUDGE_REPOS != null) env.NO_NUDGE_REPOS = process.env.NO_NUDGE_REPOS;
-  for (const k of ['UPSTREAM_REPO', 'UPSTREAM_PINNED', 'UPSTREAM_REPOS', 'XRAY_REPO', 'XRAY_OURS', 'SEAT_PRESENCE', 'LIVE_NODE_MAP', 'LIVE_BRAND', 'LIVE_BRAND_RE', 'LIVE_SHOW_UNMAPPED', 'LIVE_FLEET_SEATS', 'HUMAN_ALIASES']) if (process.env[k] != null) env[k] = process.env[k];
+  for (const k of ['UPSTREAM_REPO', 'UPSTREAM_PINNED', 'UPSTREAM_REPOS', 'XRAY_REPO', 'XRAY_OURS', 'SEAT_PRESENCE', 'LIVE_NODE_MAP', 'LIVE_BRAND', 'LIVE_BRAND_RE', 'LIVE_SHOW_UNMAPPED', 'LIVE_FLEET_SEATS', 'HUMAN_ALIASES', 'LIVE_FEED_CAP']) if (process.env[k] != null) env[k] = process.env[k];
   Object.assign(env, fleetConfig(process.env));
   const healthArg = env.LIVE_HEALTH_URLS.split(/\s+/).filter(Boolean)[0] || '';
   const args = ['-B', '-u', script, '--out', GH_FEED, '--watch', process.env.COLLECTOR_WATCH_S || '45',
@@ -5020,8 +5021,13 @@ server.requestTimeout = 30000;
 server.headersTimeout = 15000;
 function githubFeedEvents() {
   try {
+    // The feed worker windows the document and then exits. Parsing a full-history
+    // file on this heap keeps every event resident after the backfill is done.
+    const st = fs.statSync(GH_FEED);
+    if (st.size > 8 * 1024 * 1024) return [];
     const f = JSON.parse(fs.readFileSync(GH_FEED, 'utf8'));
-    return f && Array.isArray(f.events) ? f.events : [];
+    const events = f && Array.isArray(f.events) ? f.events : [];
+    return newestEvents(events, feedCap());
   } catch (e) {
     if (e && e.code !== 'ENOENT') console.log('archive: github feed ' + (e.code || 'read'));
     return [];
