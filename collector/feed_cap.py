@@ -284,6 +284,57 @@ def _deploy_shas(rows):
     return shas
 
 
+def deploy_support_ids(rows, now=None):
+    """Events that keep a resolved deploy_pending from turning into a stale gap.
+
+    #148 kept the pending row and dropped the later commit or check that had
+    closed it. classify() then counted the pending as stale.
+    """
+    import deploy_status as ds
+    now = time.time() if now is None else now
+    verdict = ds.classify(rows, now=now)
+    if not verdict["dropped"]:
+        return set()
+    by_id = {}
+    for event in rows:
+        eid = event.get("id")
+        if eid is not None and eid not in by_id:
+            by_id[eid] = event
+    lines = ds._history(rows)
+    keep = set()
+    for eid in verdict["dropped"]:
+        pending = by_id.get(eid)
+        if not isinstance(pending, dict):
+            continue
+        repo, sha = ds._repo(pending), ds._sha(pending)
+        started = ds._ts(pending.get("t_ct"))
+        proof = None
+        for event in rows:
+            if event is pending or not ds._proves(event):
+                continue
+            if ds._repo(event) != repo or ds._ts(event.get("t_ct")) <= started:
+                continue
+            if ds._same(ds._sha(event), sha):
+                proof = event
+                break
+        if proof is not None and proof.get("id") is not None:
+            keep.add(proof.get("id"))
+            continue
+        for branch, _when, _seq, commits in ds._locate(lines, repo, sha):
+            if not commits:
+                continue
+            want = {sha, commits[-1][2]}
+            for event in rows:
+                if str(event.get("kind") or "") != "commit" or ds._repo(event) != repo:
+                    continue
+                if branch not in ds._branches(event):
+                    continue
+                got = ds._sha(event)
+                if any(ds._same(got, item) for item in want) and event.get("id") is not None:
+                    keep.add(event.get("id"))
+    return {eid for eid in keep if eid}
+
+
 def compact_stored_events(events, state=None, cap=None, now=None):
     """Working set for one repo store.
 
@@ -307,6 +358,7 @@ def compact_stored_events(events, state=None, cap=None, now=None):
         links = _link_numbers(rows, board)
         card_shas = _card_shas(rows, board, state)
         deploy_shas = _deploy_shas(rows)
+        support_ids = deploy_support_ids(rows, now)
         kept = []
         for event in rows:
             if id(event) in window_objs:
@@ -314,6 +366,9 @@ def compact_stored_events(events, state=None, cap=None, now=None):
                 continue
             eid = event.get("id")
             if eid is not None and eid in window_ids:
+                kept.append(event)
+                continue
+            if eid is not None and eid in support_ids:
                 kept.append(event)
                 continue
             t = _epoch(event.get("t_ct"))

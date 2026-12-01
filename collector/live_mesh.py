@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True   # never write __pycache__ into the upstream che
 SRC = os.environ.get("LIVE_MESH_SRC", str(Path(__file__).resolve().parent.parent.parent / "live-mesh"))
 sys.path.insert(0, SRC)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from feed_cap import cap_file, feed_cap, window_events, window_note  # noqa: E402
+from feed_cap import cap_file, feed_cap, release_heap, window_events, window_note  # noqa: E402
 import fetch_feed as ff  # noqa: E402
 import live_collect as uc  # noqa: E402
 import live_flow  # noqa: E402
@@ -57,6 +57,28 @@ if MODE not in ("all", "github", "box"):
 COLLECTORS: dict = {}
 FLEET: dict = {}
 STATS = {"passes": 0}
+
+
+def collector_pool():
+    """How many repo collectors run at once. One keeps a single store resident.
+
+    The GitHub client and the on-disk store are not safe to overlap, so a
+    higher COLLECTOR_POOL is clamped to 1.
+    """
+    try:
+        n = int(os.environ.get("COLLECTOR_POOL", "1"))
+    except ValueError:
+        n = 1
+    return 1 if n < 1 else 1
+
+
+def schedule_repos(repos, run, pool=1):
+    """Run each repo pass, one after another. `pool` above 1 is still one at a time."""
+    if pool < 1:
+        pool = 1
+    # One worker. Two stores at once would keep two histories resident.
+    _ = pool
+    return [run(repo) for repo in repos]
 
 
 def ts(iso):
@@ -212,14 +234,57 @@ def build(args, gh):
     out_dir = Path(args.out).parent
     t0 = time.time()
     events, backfill_done = [], {}
-    for repo in (args.repos if MODE != "box" else []):
-        col = COLLECTORS.get(repo) or COLLECTORS.setdefault(repo, uc.RepoCollector(repo, out_dir / "store", ff, ff.log))
+    facts = []
+    # One repo at a time. Spill that repo's events, then drop the collector
+    # before the next repo's API pass. The merged list exists only for the model.
+    COLLECTORS.clear()
+    store_dir = out_dir / "store"
+    if store_dir.is_dir():
+        for old in store_dir.glob(".slice.*.json"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    deadline = time.time() + uc.BACKFILL_SECONDS
+    repo_times = []
+    slices = []
+
+    def poll_repo(repo):
+        started = time.time()
+        col = uc.RepoCollector(repo, out_dir / "store", ff, ff.log)
         try:
-            backfill_done[repo] = col.run(c, time.time() + uc.BACKFILL_SECONDS)
+            done = col.run(c, deadline)
         except uc.AuthExpired as e:   # never write a stale feed that looks fresh; let the supervisor re-mint
             ff.log(f"{repo}: {e} (token expired) -> exit {EXIT_REMINT} to re-mint; feed not written")
             raise SystemExit(EXIT_REMINT)
-        events.extend(col.ev.values())
+        kept = list(col.ev.values())
+        one = live_flow.dump_facts(live_flow.facts_from_collector(repo, col, uc.node))
+        elapsed = time.time() - started
+        ff.log(f"{col.short}: repo pass {elapsed:.0f}s, {len(kept)} events")
+        blob = out_dir / "store" / f".slice.{repo.replace('/', '__')}.{os.getpid()}.json"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_text(json.dumps({"events": kept, "facts": one}, ensure_ascii=False), encoding="utf-8")
+        n_kept = len(kept)
+        del col, kept, one
+        release_heap()
+        return repo, done, blob, n_kept, elapsed
+
+    if MODE != "box":
+        try:
+            for repo, done, blob, _n, elapsed in schedule_repos(list(args.repos), poll_repo, collector_pool()):
+                backfill_done[repo] = done
+                slices.append(blob)
+                repo_times.append(elapsed)
+            for blob in slices:
+                payload = json.loads(blob.read_text(encoding="utf-8"))
+                events.extend(payload.get("events") or [])
+                facts.append(live_flow.load_facts(payload.get("facts")))
+        finally:
+            for blob in slices:
+                try:
+                    blob.unlink()
+                except OSError:
+                    pass
     if MODE != "box" and upstream.enabled():
         watcher = UPSTREAM.get("u") or UPSTREAM.setdefault("u", upstream.UpstreamCollector(out_dir / "store", token or "", uc.node, ff.log))
         events.extend(watcher.run())
@@ -242,8 +307,9 @@ def build(args, gh):
             events.extend(fleet.scan_host())
         except Exception as ex:  # noqa: BLE001
             ff.log(f"host scan skipped ({type(ex).__name__})")
-    uniq = ff.merge([dict(e) for e in events])
-    live_flow.Flow(COLLECTORS, uc.node).apply(uniq)   # hop list per event (real flow direction)
+    # The store was saved and released. merge and the hop pass mutate this list in place.
+    uniq = ff.merge(events)
+    live_flow.Flow.from_facts(facts, uc.node).apply(uniq)   # hop list per event (real flow direction)
     uniq = uc.fleet_only(uniq)   # unmapped logins never reach fleet state, board, packets or the feed
     fleet_state = fleet.fleet_state(uniq)
     wave = board_wave(uniq, MODE != "github", live_fleet.activity_prompts(fleet.path))   # host mode: model only, never local board files; cards / packets / beats from the same (fleet-only) events; host mode too
@@ -256,8 +322,13 @@ def build(args, gh):
         except (uc.RateLow, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
             ff.log("reconcile: skipped (open-number query failed)")
     STATS["passes"] += 1
-    gaps = sorted({f"{r}: deployments {v}" for r, col in COLLECTORS.items()
-                   for k, v in col.st["gaps"].items() if k == "deployments" and v})
+    gaps = sorted(
+        f"{one['repo']}: deployments {one['gaps'].get('deployments')}"
+        for one in facts
+        if one.get("gaps", {}).get("deployments")
+    )
+    if repo_times:
+        ff.log(f"cycle {sum(repo_times):.0f}s over {len(repo_times)} repos")
     ff.log(f"pass {STATS['passes']}: REST {c.calls} calls ({c.not_modified} x 304), GraphQL {c.gql_calls} q / "
            f"{c.gql_points} pts, core remaining {c.remaining}, gql remaining {c.gql_remaining}, "
            f"{time.time() - t0:.0f}s, backfill done {all(backfill_done.values())}, "
@@ -285,7 +356,7 @@ def build(args, gh):
             "times and a short source tag only). Fleet seats are active if an owned file changed or the seat acted "
             "on GitHub in the last 15 min.",
         ] + [f"Gap: {g}" for g in gaps],
-        "repos_unreadable": sorted(col.repo for col in COLLECTORS.values() if getattr(col, "unreadable", None)),
+        "repos_unreadable": sorted(one["repo"] for one in facts if one.get("unreadable")),
         "backfill_complete": all(backfill_done.values()),
         "source": MODE,
         "fleet": fleet_state,
@@ -338,6 +409,10 @@ def write(feed, out):
     mark = os.environ.get("LIVE_WRITE_MARK")   # release.sh waits for this (new release has written once)
     if mark:
         Path(mark).write_text(f"{time.time():.0f}\n")
+    # The page file is the window. Drop the full merged list before the next pass.
+    if isinstance(feed, dict) and feed.get("events"):
+        feed["events"] = []
+        release_heap()
     return n
 
 

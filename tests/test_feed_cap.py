@@ -179,5 +179,30 @@ class FeedCapTest(unittest.TestCase):
                 os.environ["LIVE_FEED_CAP"] = previous
 
 
+class DeployStaleTest(unittest.TestCase):
+    def test_later_deploy_does_not_become_a_stale_gap(self):
+        import deploy_status
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        rows = [
+            ev("c1", "commit", "2026-10-01T12:00:00+00:00", sha=sha_a, branches=["main"]),
+            ev("pend", "deploy_pending", "2026-10-01T12:01:00+00:00", sha=sha_a, state="pending"),
+            ev("c2", "commit", "2026-10-02T12:00:00+00:00", sha=sha_b, branches=["main"]),
+            ev("ship", "deploy", "2026-10-02T12:05:00+00:00", sha=sha_b, state="success"),
+            ev("noise", "check_run", "2026-06-01T12:00:00+00:00", sha="c" * 40, conclusion="success"),
+        ]
+        events = {row["id"]: row for row in rows}
+        full = deploy_status.classify(rows, now=NOW)
+        self.assertEqual(full["stale"], [])
+        self.assertIn("pend", full["dropped"])
+        kept = feed_cap.compact_stored_events(events, {"prs": {}}, 1, now=NOW)
+        again = deploy_status.classify(list(kept.values()), now=NOW)
+        self.assertEqual(again["stale"], [])
+        self.assertIn("pend", kept)
+        self.assertIn("c1", kept)
+        self.assertIn("c2", kept)
+        self.assertNotIn("noise", kept)
+
+
 if __name__ == "__main__":
     unittest.main()
