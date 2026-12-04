@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ackMergeRecord, commitInboxMove, handoffChain, routeHandoff } from '../handoff.mjs';
 import { seatStatus } from '../presence.mjs';
+import { clockEnv } from './clock-env.mjs';
 
 const APP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = 'abcdef1234567890';
@@ -99,6 +100,7 @@ test('critic merge and critic_fail follow the card, and a dedupe hit names that 
   const child = spawn(process.execPath, [path.join(APP, 'server.mjs')], {
     cwd: APP,
     env: {
+      ...clockEnv(),
       PORT: '0', PATH: process.env.PATH, COLLECTOR: 'off', SERVER_ROUTING: 'off', STATION_NUDGE: 'off',
       SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
       INGEST_SECRET: ingestSecret,

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { listenPort } from './free-port.mjs';
 import { createWakeState } from '../wake-gate.mjs';
 import { allowWake, readWakeFilter, readyPacket } from '../wake-filter.mjs';
+import { clockEnv } from './clock-env.mjs';
 
 const NOW = 1_700_000_000_000;
 const on = readWakeFilter({});
@@ -75,6 +76,7 @@ const hooks = Object.fromEntries(['critic', 'forge'].map(s => [s, { url: `${W}/$
 let logs = '';
 const srv = spawn(process.execPath, [path.join(APP, 'server.mjs')], {
   env: {
+    ...clockEnv(),
     PORT: '0', PATH: process.env.PATH, COLLECTOR: 'off', SERVER_ROUTING: 'off', STATION_NUDGE: 'off', MESH_DATA_DIR: DATA,
     INGEST_SECRET: ING, SESSION_SECRET: crypto.randomBytes(32).toString('hex'), SEAT_KEYS: JSON.stringify(KEYS),
     SEAT_WEBHOOKS: JSON.stringify(hooks), WAKE_KEY_CRITIC: 'kc', WAKE_KEY_FORGE: 'kf',
