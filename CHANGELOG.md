@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.0.2 — 2026-12-04
+
+- The superseded-review fixture stays inside the seven-day inbox window. A save drops a line older than seven days. The review stamps were 2026-11-18, so the sweep that acks an old head also dropped the current-head review. #136
+- The fleet board's resident set is the live window. The collector keeps the newest window plus cards still on the board, and shrinks an oversized store in a short-lived process so the long-running heap never parses it. The feed read keeps that same window. A feed file over 8 MiB is not parsed on the server heap. #148
+- Repo collectors run one at a time. One repo is polled, its events are spilled, and that store is released before the next. The merge uses that list in place. A `deploy_pending` that a later commit already closed keeps that proof, so it does not show up as a new stale gap. #149
+
 ## 1.0.1 — 2026-11-30
 
 - `/healthz` reports `version` from this package and `sha` from `RAILWAY_GIT_COMMIT_SHA`. A value that is not 7 to 64 hex characters is an empty string. xray#1247
