@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "collector"))
@@ -174,7 +175,7 @@ class WakePacket(unittest.TestCase):
     def test_an_ask_line_survives_deliver(self):
         note = {
             "id": "0xRayAI/xray!1261:comment:1",
-            "t_ct": "2026-11-24T18:00:00-06:00",
+            "t_ct": datetime.now(_zone()).isoformat(timespec="seconds"),
             "from": "GitHub",
             "kind": "issue_comment",
             "label": "note",
