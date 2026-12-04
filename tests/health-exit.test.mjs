@@ -135,6 +135,6 @@ test('railway keeps one replica and the supervisor does not kill its own pid', (
   assert.equal(docker.includes('health-exit.mjs'), true);
   assert.equal(docker.includes('ENTRYPOINT ["/app/docker-entrypoint.sh"]'), true);
   const pkg = JSON.parse(fs.readFileSync(path.join(appDir, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.1');
+  assert.equal(pkg.version, '1.0.2');
   assert.equal(pkg.private, true);
 });
