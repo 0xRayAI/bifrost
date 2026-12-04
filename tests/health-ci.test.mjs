@@ -8,12 +8,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { clockEnv } from './clock-env.mjs';
 
 const APP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function start(data, extra = {}) {
   const child = spawn(process.execPath, [path.join(APP, 'server.mjs')], {
     env: {
+      ...clockEnv(),
       PORT: '0',
       MESH_PASSWORD: 'pw-' + crypto.randomBytes(4).toString('hex'),
       SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
