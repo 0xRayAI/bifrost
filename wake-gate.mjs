@@ -95,6 +95,15 @@ export function wakeUnreachable(status) {
   return /^http_50[234]$/.test(error);
 }
 
+// A seat marked unreachable is probed again once its last failed wake is this old,
+// so a routine that was paused and then resumed starts getting wakes again.
+export const WAKE_PROBE_MS = 15 * 60 * 1000;
+export function wakeProbeDue(status, now = Date.now(), probeMs = WAKE_PROBE_MS) {
+  if (!status || status.ok) return false;
+  const at = Date.parse(status.at || '');
+  return !Number.isFinite(at) || now - at >= probeMs;
+}
+
 export function createWakeState() {
   return {
     sentSha: new Map(), queuedSha: new Map(), cool: new Map(), sentAt: new Map(), turnOpen: new Map(),
