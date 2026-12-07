@@ -649,3 +649,12 @@ test('a new head wakes the reviewer only when that opt-in is on, once per sha', 
   assert.equal(allowWake(only, 'critic', head, ctx()).allow, true);
   assert.equal(readWakeFilter({ SEAT_WAKE_REVIEWER_ON_NEW_HEAD: '1' }).reviewerOnNewHead, true);
 });
+
+test('a retest seat wakes on a merge it does not own', () => {
+  const retest = readWakeFilter({}, { retest: ['seat-a'] });
+  const merged = line({ type: 'merged', kind: 'merged', repo: 'acme/one', number: 59 });
+  assert.equal(allowWake(on, 'seat-a', merged, ctx({ owner: 'forge', closed: true })).allow, false);
+  assert.equal(allowWake(retest, 'seat-a', merged, ctx({ owner: 'forge', closed: true })).allow, true);
+  assert.equal(allowWake(retest, 'seat-b', merged, ctx({ owner: 'forge', closed: true })).allow, false);
+  assert.equal(allowWake(retest, 'seat-a', line({ type: 'issue_comment', title: 'hello' }), ctx({ owner: 'forge' })).allow, false);
+});
