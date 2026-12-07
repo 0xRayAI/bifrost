@@ -38,7 +38,7 @@ import { applySchedule, normalizeFleetMode, normalizeFleetRoute, scheduleBoundar
 import { createBatch } from './pr-batch.mjs';
 import { idsToAck, idsToAckOnClose } from './ci-clear.mjs';
 import { stationDue } from './station-tick.mjs';
-import { loadFleetFace } from './fleet-face.mjs';
+import { loadFleetFace, avatarDirOf } from './fleet-face.mjs';
 import { liveLine, backlogOf, nudgeTargets, markShed, settleShed, shedTtlMs, staleSweepIds, stillPostponed } from './inbox-queue.mjs';
 import { feedCap, newestEvents } from './feed-read-worker.mjs';
 const CI_NODES = loadCiNodes();
@@ -130,8 +130,8 @@ for (const f of fs.readdirSync(PUB)) {
   if (!TYPES[ext]) continue;
   STATIC.set('/' + f, { type: TYPES[ext], body: fs.readFileSync(path.join(PUB, f)) });
 }
-// Portraits: only a directory this deploy names (LIVE_AVATAR_DIR). The image does not serve a baked-in team.
-const AVATAR_DIR = String(process.env.LIVE_AVATAR_DIR || '').trim();
+// Portraits: LIVE_AVATAR_DIR, or config/avatars when that directory exists.
+const AVATAR_DIR = avatarDirOf({ env: process.env, root: path.dirname(fileURLToPath(import.meta.url)) });
 if (AVATAR_DIR && fs.existsSync(AVATAR_DIR)) for (const f of fs.readdirSync(AVATAR_DIR)) {
   if (/^[a-z0-9._-]+\.png$/i.test(f)) STATIC.set('/avatars/' + f.toLowerCase(), { type: 'image/png', body: fs.readFileSync(path.join(AVATAR_DIR, f)) });
 }

@@ -49,7 +49,7 @@
   drawn.forEach(function (s) { if (s.role) sub[s.id] = s.role; });
   reset(L.SUB, sub);
   reset(L.SQUARE, { GitHub: 1, Railway: 1 });
-  reset(L.GLYPH, {});
+  reset(L.GLYPH, spec.glyphs && typeof spec.glyphs === 'object' ? spec.glyphs : {});
 
   var edges = [];
   Object.keys(sats).forEach(function (k) { if (k !== 'GitHub') edges.push([k, 'GitHub']); });
