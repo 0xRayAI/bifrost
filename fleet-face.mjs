@@ -122,6 +122,32 @@ function cleanLabels(map) {
   return out;
 }
 
+function cleanGlyphs(map) {
+  const out = {};
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
+  for (const [key, value] of Object.entries(map)) {
+    const name = String(key || '').trim().slice(0, 64);
+    const glyph = String(value || '').trim().slice(0, 16);
+    if (!name || !glyph || /[<>]/.test(name) || /[<>]/.test(glyph)) continue;
+    out[name] = glyph;
+  }
+  return out;
+}
+
+// LIVE_AVATAR_DIR wins. When it is unset, portraits in config/avatars/ are used if that directory exists.
+export function avatarDirOf({ env = process.env, root } = {}) {
+  const base = root || path.dirname(fileURLToPath(import.meta.url));
+  const named = String(env.LIVE_AVATAR_DIR || '').trim();
+  if (named) return named;
+  const fallback = path.join(base, 'config', 'avatars');
+  try {
+    if (fs.statSync(fallback).isDirectory()) return fallback;
+  } catch {
+    return '';
+  }
+  return fallback;
+}
+
 function cleanAliases(map, allowed) {
   const out = {};
   if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
@@ -227,7 +253,7 @@ export function loadFleetFace({ env = process.env, root, owner = '' } = {}) {
     outside: outside.has(id),
     parked: parked.has(id),
   }));
-  const avatarDir = String(env.LIVE_AVATAR_DIR || '').trim();
+  const avatarDir = avatarDirOf({ env, root: base });
   const avatarKeys = avatarIds(avatarDir, ownerName ? [...fleetSeats, ownerName] : fleetSeats);
   const spec = {
     name: String(env.LIVE_SITE_NAME || site.name || 'Bifrost').replace(/[<>&"']/g, '').slice(0, 60) || 'Bifrost',
@@ -238,6 +264,7 @@ export function loadFleetFace({ env = process.env, root, owner = '' } = {}) {
     aliases: cleanAliases(layout.aliases, allowed),
     outside_logins: outsideLogins(nodes, outside),
     avatars: avatarKeys,
+    glyphs: cleanGlyphs(layout.glyphs),
     board_names: boardNames(site, layout.board_names),
     wordmark: layout.wordmark === true,
     foot: typeof layout.foot === 'string' ? layout.foot.replace(/[<>]/g, '').slice(0, 80) : '',

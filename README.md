@@ -48,7 +48,7 @@ The coordinator, operator, and reviewer are resolved in this order: `LIVE_ROLE_C
 
 `GET /healthz` is open. `seats` is the fleet's seat ids, in roster order (or `LIVE_SEAT_IDS` order). It is strings only: no keys, no logins, no webhook URLs. A setup check is `GET /healthz` and a comparison of `seats` to the fleet. The fields `arch1_launch` and `arch1_inbox` are present only when `arch1` is one of those ids. The stats strip adds the arch1 backlog column only when the feed includes that number.
 
-The owner node is `LIVE_OWNER`, otherwise the `owner-name` file. The page title is `site.json` `name` and `title` (`LIVE_SITE_NAME` and `LIVE_SITE_TITLE` win). Names in `site.json` (`name`, `node`, and host values) are the board, not canvas nodes. `config/layout.json` is optional and is the only layout file that is read. `config/layout.example.json` is not. Portraits are served only when `LIVE_AVATAR_DIR` is set; the files are `avatars/<seat-id>.png` and the public tree ships none.
+The owner node is `LIVE_OWNER`, otherwise the `owner-name` file. The page title is `site.json` `name` and `title` (`LIVE_SITE_NAME` and `LIVE_SITE_TITLE` win). Names in `site.json` (`name`, `node`, and host values) are the board, not canvas nodes. `config/layout.json` is optional and is the only layout file that is read. `config/layout.example.json` is not. Portraits are `<seat-id>.png` files. `LIVE_AVATAR_DIR` selects that directory. When it is unset, `config/avatars` is used if that directory exists. The public tree ships none.
 
 ## Working lights
 
@@ -68,14 +68,6 @@ Station seats are `STATION_SEATS` when that variable is set. Otherwise they are 
 
 The committed `collector/fleet-roster.json`, `collector/fleet-nodes.json`, `collector/routing/inbox-roles.json`, and `collector/site.json` are this fleet. Leave them in place and the board still has these seats, the coordinator on blinky, the operator on forge, and the reviewer on critic. `station` on the roster is `forge`, `critic`, `blinky`, `arch1`, which is the previous station tick. `arch1_launch` and `arch1_inbox` stay on `/healthz` because `arch1` is in that roster.
 
-To keep the previous canvas, owner node, portraits, and wordmark, set:
-
-| Setting | Value |
-| --- | --- |
-| `LIVE_OWNER` | `Blaze` (or write `Blaze` in `owner-name`; the committed file is `owner`) |
-| `LIVE_AVATAR_DIR` | `config/avatars` |
-| `config/layout.json` | copy of `config/layout.example.json` |
-
-`config/layout.example.json` is not read. Without the copy, seats still draw, on a generated ring, with no Coord alias and no wordmark. Without `LIVE_AVATAR_DIR`, seats use the letter badge. `STATION_SEATS` overrides the roster `station` array. `LIVE_ROLE_COORD`, `LIVE_ROLE_OPS`, and `LIVE_ROLE_REVIEW` override the routing file and the roster role text.
+The committed `config/layout.json` keeps the previous canvas, aliases, and wordmark, and gives lookout 🔭 and rivet 🔩 glyphs (those two seats are on the live `LIVE_SEAT_IDS` list; they are not in the committed roster yet). `config/avatars` holds the portraits and is served when `LIVE_AVATAR_DIR` is unset. `LIVE_OWNER` should be `Blaze` (or write `Blaze` in `owner-name`; the committed file is `owner`). `LIVE_AVATAR_DIR` overrides the portrait directory. Without `config/layout.json`, seats still draw, on a generated ring, with no Coord alias and no wordmark. Without portraits in that directory, seats use the letter badge or a glyph. `STATION_SEATS` overrides the roster `station` array. `LIVE_ROLE_COORD`, `LIVE_ROLE_OPS`, and `LIVE_ROLE_REVIEW` override the routing file and the roster role text.
 
 No secrets belong in this tree. Roster and site mode are the committed JSON under `collector/`.
