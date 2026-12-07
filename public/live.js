@@ -205,6 +205,7 @@
     if (!e || (e.kind !== 'seat_prompt' && e.kind !== 'prompt_message')) return null;
     var from = e.from || 'owner';
     var to = e.to || '';
+    var room = typeof e.room === 'string' ? e.room.trim() : '';
     var note = typeof e.note === 'string' ? e.note.trim() : '';
     if (!note && typeof e.label === 'string') {
       var arrow = e.label.indexOf('\u2192');
@@ -214,7 +215,7 @@
     var line = from + ' \u2192 ' + to + (note ? ': ' + note : '');
     var cap = 72;
     var short = line.length > cap ? line.slice(0, cap - 1) + '\u2026' : line;
-    return { from: from, to: to, note: note, line: line, short: short };
+    return { from: from, to: to, room: room, note: note, line: line, short: short };
   }
 
   function cleanLabel(s) {
