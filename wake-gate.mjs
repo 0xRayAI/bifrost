@@ -277,6 +277,12 @@ function authorIndex(rows, idxs) {
 
 // Routed seat, then handoff `to`, then the card owner, then the default seat for an unassigned issue.
 // Blinky keeps the inbox copy for an unassigned issue and for a comment the author also received.
+export function isStationWake(line) {
+  if (!line || typeof line !== 'object') return false;
+  if (String(line.kind || '').trim().toLowerCase() === 'station') return true;
+  return String(line.id || '').startsWith('nudge:station:');
+}
+
 export function classifyBatch(lines, ctx = {}) {
   const ownerOf = typeof ctx.owner === 'function' ? ctx.owner : () => '';
   const rows = (Array.isArray(lines) ? lines : []).filter(Boolean).map(line => ({ line, seat: seatOf(line) }));
@@ -373,7 +379,7 @@ export function classifyBatch(lines, ctx = {}) {
     }
     if (!seat) { skips.push({ seat: '', line, reason: 'unassigned' }); return; }
     const actor = actorSeat(line, ctx);
-    if (actor && actor === seat && !isPacketR(line)) {
+    if (actor && actor === seat && !isPacketR(line) && !isStationWake(line)) {
       skips.push({ seat, line, reason: 'own_actor' });
       return;
     }
