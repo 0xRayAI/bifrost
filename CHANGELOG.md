@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.0.3 — 2026-12-07
+
+- A seat whose last wake failed is tried again 15 minutes later. Before, a paused-then-resumed routine stayed marked unreachable, so every line escalated away and the seat was never woken again (forge from 2026-11-24). `WAKE_PROBE_MS` in wake-gate.mjs. #154
+- Config portraits and the layout canvas are served by default, so custom seat avatars load on the board. #153
+
 ## 1.0.2 — 2026-12-04
 
 - The superseded-review fixture stays inside the seven-day inbox window. A save drops a line older than seven days. The review stamps were 2026-11-18, so the sweep that acks an old head also dropped the current-head review. #136
