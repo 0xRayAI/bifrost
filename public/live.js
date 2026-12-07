@@ -212,7 +212,7 @@
       var colon = arrow === -1 ? -1 : e.label.indexOf(':', arrow);
       if (colon !== -1) note = e.label.slice(colon + 1).trim();
     }
-    var line = from + ' \u2192 ' + to + (room ? ' \u00b7 ' + room : '') + (note ? ': ' + note : '');
+    var line = from + ' \u2192 ' + to + (note ? ': ' + note : '');
     var cap = 72;
     var short = line.length > cap ? line.slice(0, cap - 1) + '\u2026' : line;
     return { from: from, to: to, room: room, note: note, line: line, short: short };

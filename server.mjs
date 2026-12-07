@@ -3148,7 +3148,7 @@ header = mergedHeader();
 function full() {   // built lazily: only the first full GET after a change pays for stringify + gzip
   refreshWorking();
   if (fullDirty) {
-    feedBody = Buffer.from(JSON.stringify({ ...maskHeader(header), cursor: cursor(), events: [...evs.values()].map(v => mask(v.e)) }));
+    feedBody = Buffer.from(JSON.stringify({ ...maskHeader(header), cursor: cursor(), events: [...evs.values()].map(v => hideRoom(mask(v.e))) }));
     feedGz = zlib.gzipSync(feedBody, { level: 6 }); feedEtag = `"${cursor()}"`; fullDirty = false;
   }
   return { body: feedBody, gz: feedGz, etag: feedEtag };
@@ -3195,6 +3195,13 @@ function isPrivate(o) {
   const r = o.repo.toLowerCase();
   return privateRepos.has(r) || (!r.includes('/') && privateShort.has(r));
 }
+// Public board and unauthenticated /history must not carry a prompt room. Seat-token /history keeps it.
+function hideRoom(v) {
+  if (!v || typeof v !== 'object' || !Object.prototype.hasOwnProperty.call(v, 'room')) return v;
+  const o = { ...v };
+  delete o.room;
+  return o;
+}
 function mask(v) {
   if (!privateRepos.size || v === null || typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map(mask);
@@ -3202,7 +3209,7 @@ function mask(v) {
   const o = {}; for (const k of Object.keys(v)) o[k] = mask(v[k]); return o;
 }
 function since(c, raw = false) {   // raw: unmasked (ingest-secret inbox routing only)
-  const mk = raw ? x => x : mask;  // null -> client must refetch the full feed
+  const mk = raw ? x => x : e => hideRoom(mask(e));  // null -> client must refetch the full feed
   const m = /^([A-Za-z0-9_-]+)\.(\d+)$/.exec(String(c || ''));
   if (!m || m[1] !== EPOCH) return null;
   const s = Number(m[2]);
@@ -3213,7 +3220,7 @@ function since(c, raw = false) {   // raw: unmasked (ingest-secret inbox routing
 }
 // Stable read for a feed key. The page feed keeps header.fleet. This one does not: no presence, no roster, no board.
 function feedView(sinceParam) {
-  if (sinceParam == null || sinceParam === '') return { cursor: cursor(), events: [...evs.values()].map(v => mask(v.e)) };
+  if (sinceParam == null || sinceParam === '') return { cursor: cursor(), events: [...evs.values()].map(v => hideRoom(mask(v.e))) };
   const d = since(sinceParam);
   if (d === 'same') return 'same';
   if (!d) return { reset: true, cursor: cursor() };
@@ -4078,7 +4085,7 @@ function activityEvent(line, opts) {
   const to = prompt ? (line.to || line.seat) : (line.to || (line.agent ? 'cloud' : 'Bifrost'));
   const note = prompt && typeof line.note === 'string' ? line.note : '';
   const extra = prompt ? '' : (line.tag ? ' · ' + line.tag : '');
-  const label = prompt ? `${from} → ${to}${line.room ? ' · ' + line.room : ''}${note ? ': ' + note : ''}` : `${line.seat} ${line.kind} ${line.action}${extra}`;
+  const label = prompt ? `${from} → ${to}${note ? ': ' + note : ''}` : `${line.seat} ${line.kind} ${line.action}${extra}`;
   const ref = mentionedCard([line.tag, line.note, line.pr].filter(part => typeof part === 'string').join('\n'));
   const ev = { id: `act:${line.id}`, t_ct: ctOffset(line.t_ct), from, to, kind: `seat_${line.kind}`, direction: 'internal',
     label, src_file: 'activity', repo: ref ? ref.repo : null };
@@ -4559,11 +4566,9 @@ async function handle(req, res) {
     return json(req, res, 200, { date, kind, lines: readArchive(date, kind).lines });
   }
   if ((p === '/history' || p === '/history/cards' || p === '/history/transitions' || p === '/history/export') && m === 'GET') {
-    if (!validSession(req)) {
-      let who;
-      try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
-      if (!who) return json(req, res, 401, { error: 'unauthorized' });
-    }
+    let who = null;
+    try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who && !validSession(req)) return json(req, res, 401, { error: 'unauthorized' });
     const q = {
       state: url.searchParams.get('state') || '',
       card: url.searchParams.get('card') || '',
@@ -4588,7 +4593,8 @@ async function handle(req, res) {
     const date = url.searchParams.get('date') || '';
     if (!date) return json(req, res, 200, { days: archiveDays() });
     if (!validArchiveDate(date)) return json(req, res, 400, { error: 'bad date' });
-    return json(req, res, 200, { date, events: await historyEvents(date) });
+    const events = await historyEvents(date);
+    return json(req, res, 200, { date, events: who ? events : events.map(hideRoom) });
   }
   if (p === '/robots.txt' && (m === 'GET' || m === 'HEAD')) return send(req, res, 200, 'text/plain; charset=utf-8', 'User-agent: *\nDisallow: /\n');
 
