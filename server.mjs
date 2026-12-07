@@ -4475,6 +4475,7 @@ const json = (req, res, status, obj, extra) => send(req, res, status, 'applicati
 function loginPage(msg = '') {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>${SITE.name} · live mesh</title>
+<link rel="icon" href="/favicon.png">
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f17;color:#dde3ee;font:15px system-ui,sans-serif}
 form{background:#141b27;padding:28px 30px;border-radius:12px;min-width:260px;box-shadow:0 8px 30px #0006}
 h1{font-size:17px;margin:0 0 18px;font-weight:600;letter-spacing:.02em}input{width:100%;box-sizing:border-box;padding:10px;border-radius:7px;border:1px solid #2c3850;background:#0b0f17;color:#dde3ee;font-size:15px}
@@ -4987,7 +4988,7 @@ async function handle(req, res) {
 
   if (m !== 'GET' && m !== 'HEAD') return send(req, res, 405, 'text/plain', 'method not allowed', { Allow: 'GET, HEAD' });
 
-  if (p === '/favicon.ico' && (PUBLIC || validSession(req))) {   // public mode: open like the page (was a 401)
+  if ((p === '/favicon.ico' || p === '/favicon.png') && (m === 'GET' || m === 'HEAD')) {   // open in gated mode too (was a 401 before login)
     const fi = STATIC.get('/favicon.png');
     return fi ? send(req, res, 200, fi.type, fi.body) : send(req, res, 204, 'image/png', Buffer.alloc(0));
   }
