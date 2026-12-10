@@ -1567,7 +1567,7 @@ function seatAvailability(name) {
 }
 function placeHandoff(line) {
   if (!handoffKind(line)) return { queued: false };
-  const route = routeHandoff(cardOfLine(line), seatAvailability);
+  const route = routeHandoff(cardOfLine(line), seatAvailability, line.from);
   const seat = canonSeat(route.seat);
   if (!seat || !SEAT_IDS.includes(seat)) return { queued: false };
   line.seat = seat;
@@ -1692,10 +1692,24 @@ function dotsFleet(fleet, now = Date.now()) {   // Assistant node state, merged 
 // cards: the collector waveboard, plus one card per accepted source item. A collector pass replaces only the wave cards.
 let waveCards = []; let bfCards = []; let seedHold = []; let nudges = []; let waveSig = ''; let boardSig = '';
 let WAVE_SEED = { waves: [] };
+let WAVE_SEED_INFO = { source: '', file: '', sha256: '', waves: 0 };
+
+function stampWaveSeed(file, seed, env = process.env) {
+  const waves = Array.isArray(seed && seed.waves) ? seed.waves.length : 0;
+  let sha = '';
+  try {
+    if (file && fs.existsSync(file)) sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16);
+  } catch { /* stamp stays empty */ }
+  let source = 'bundled';
+  if (env && env.BIFROST_WAVE_SEED) source = 'env';
+  else if (String(file || '').includes(`${path.sep}house${path.sep}`) || String(file || '').endsWith(`${path.sep}house/bifrost-waves.json`.replaceAll('/', path.sep))) source = 'house';
+  WAVE_SEED_INFO = { source, file: path.basename(String(file || '')) || '', sha256: sha, waves };
+}
 try {
   const seedPath = resolveWaveSeed(path.dirname(fileURLToPath(import.meta.url)), process.env, (file) => fs.existsSync(file));
   const seed = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
   if (seed && Array.isArray(seed.waves)) WAVE_SEED = seed;
+  stampWaveSeed(seedPath, WAVE_SEED);
 } catch { /* a fleet with no seed file does not schedule waves */ }
 try {
   const held = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'wave-seed.json'), 'utf8'));
@@ -3148,7 +3162,7 @@ header = mergedHeader();
 function full() {   // built lazily: only the first full GET after a change pays for stringify + gzip
   refreshWorking();
   if (fullDirty) {
-    feedBody = Buffer.from(JSON.stringify({ ...maskHeader(header), cursor: cursor(), events: [...evs.values()].map(v => mask(v.e)) }));
+    feedBody = Buffer.from(JSON.stringify({ ...maskHeader(header), cursor: cursor(), events: [...evs.values()].map(v => hideRoom(mask(v.e))) }));
     feedGz = zlib.gzipSync(feedBody, { level: 6 }); feedEtag = `"${cursor()}"`; fullDirty = false;
   }
   return { body: feedBody, gz: feedGz, etag: feedEtag };
@@ -3195,6 +3209,13 @@ function isPrivate(o) {
   const r = o.repo.toLowerCase();
   return privateRepos.has(r) || (!r.includes('/') && privateShort.has(r));
 }
+// Public board and unauthenticated /history must not carry a prompt room. Seat-token /history keeps it.
+function hideRoom(v) {
+  if (!v || typeof v !== 'object' || !Object.prototype.hasOwnProperty.call(v, 'room')) return v;
+  const o = { ...v };
+  delete o.room;
+  return o;
+}
 function mask(v) {
   if (!privateRepos.size || v === null || typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map(mask);
@@ -3202,7 +3223,7 @@ function mask(v) {
   const o = {}; for (const k of Object.keys(v)) o[k] = mask(v[k]); return o;
 }
 function since(c, raw = false) {   // raw: unmasked (ingest-secret inbox routing only)
-  const mk = raw ? x => x : mask;  // null -> client must refetch the full feed
+  const mk = raw ? x => x : e => hideRoom(mask(e));  // null -> client must refetch the full feed
   const m = /^([A-Za-z0-9_-]+)\.(\d+)$/.exec(String(c || ''));
   if (!m || m[1] !== EPOCH) return null;
   const s = Number(m[2]);
@@ -3213,7 +3234,7 @@ function since(c, raw = false) {   // raw: unmasked (ingest-secret inbox routing
 }
 // Stable read for a feed key. The page feed keeps header.fleet. This one does not: no presence, no roster, no board.
 function feedView(sinceParam) {
-  if (sinceParam == null || sinceParam === '') return { cursor: cursor(), events: [...evs.values()].map(v => mask(v.e)) };
+  if (sinceParam == null || sinceParam === '') return { cursor: cursor(), events: [...evs.values()].map(v => hideRoom(mask(v.e))) };
   const d = since(sinceParam);
   if (d === 'same') return 'same';
   if (!d) return { reset: true, cursor: cursor() };
@@ -3659,7 +3680,7 @@ function healthBody() {   // public: counts, times, ages (s), version, sha, and 
     cards_behind: behind, stale_status: staleStatus,
     last_tick: passAt ? new Date(passAt).toISOString() : null, stalled,
     history_ready: historyState.ready, history_redis: historyState.redis, history_cards: historyState.cards,
-    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges };
+    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO };
   if (SEAT_IDS.includes('arch1')) {
     body.arch1_launch = arch1Launch.health();
     body.arch1_inbox = arch1InboxDepth();
@@ -4475,6 +4496,7 @@ const json = (req, res, status, obj, extra) => send(req, res, status, 'applicati
 function loginPage(msg = '') {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>${SITE.name} · live mesh</title>
+<link rel="icon" href="/favicon.png">
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f17;color:#dde3ee;font:15px system-ui,sans-serif}
 form{background:#141b27;padding:28px 30px;border-radius:12px;min-width:260px;box-shadow:0 8px 30px #0006}
 h1{font-size:17px;margin:0 0 18px;font-weight:600;letter-spacing:.02em}input{width:100%;box-sizing:border-box;padding:10px;border-radius:7px;border:1px solid #2c3850;background:#0b0f17;color:#dde3ee;font-size:15px}
@@ -4558,11 +4580,9 @@ async function handle(req, res) {
     return json(req, res, 200, { date, kind, lines: readArchive(date, kind).lines });
   }
   if ((p === '/history' || p === '/history/cards' || p === '/history/transitions' || p === '/history/export') && m === 'GET') {
-    if (!validSession(req)) {
-      let who;
-      try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
-      if (!who) return json(req, res, 401, { error: 'unauthorized' });
-    }
+    let who = null;
+    try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who && !validSession(req)) return json(req, res, 401, { error: 'unauthorized' });
     const q = {
       state: url.searchParams.get('state') || '',
       card: url.searchParams.get('card') || '',
@@ -4587,7 +4607,8 @@ async function handle(req, res) {
     const date = url.searchParams.get('date') || '';
     if (!date) return json(req, res, 200, { days: archiveDays() });
     if (!validArchiveDate(date)) return json(req, res, 400, { error: 'bad date' });
-    return json(req, res, 200, { date, events: await historyEvents(date) });
+    const events = await historyEvents(date);
+    return json(req, res, 200, { date, events: who ? events : events.map(hideRoom) });
   }
   if (p === '/robots.txt' && (m === 'GET' || m === 'HEAD')) return send(req, res, 200, 'text/plain; charset=utf-8', 'User-agent: *\nDisallow: /\n');
 
@@ -4896,6 +4917,7 @@ async function handle(req, res) {
     if (!d || !Array.isArray(d.waves)) return json(req, res, 400, { error: 'waves array required' });
     const now = Date.now();
     WAVE_SEED = d;
+    WAVE_SEED_INFO = { source: 'apply', file: '', sha256: crypto.createHash('sha256').update(JSON.stringify(d)).digest('hex').slice(0, 16), waves: d.waves.length };
     seedHold = postedCards(d, { now, coord: cosSeat() });
     bfWrite('wave-seed.json', JSON.stringify({ updated_ct: new Date(now).toISOString(), cards: seedHold }));
     publishBoard(new Date(now).toISOString());
@@ -4987,7 +5009,7 @@ async function handle(req, res) {
 
   if (m !== 'GET' && m !== 'HEAD') return send(req, res, 405, 'text/plain', 'method not allowed', { Allow: 'GET, HEAD' });
 
-  if (p === '/favicon.ico' && (PUBLIC || validSession(req))) {   // public mode: open like the page (was a 401)
+  if ((p === '/favicon.ico' || p === '/favicon.png') && (m === 'GET' || m === 'HEAD')) {   // open in gated mode too (was a 401 before login)
     const fi = STATIC.get('/favicon.png');
     return fi ? send(req, res, 200, fi.type, fi.body) : send(req, res, 204, 'image/png', Buffer.alloc(0));
   }

@@ -52,10 +52,18 @@ export function readWakeFilter(env = {}, roster = null) {
   if (!parsed && roster && typeof roster.wake_filter === 'object') parsed = roster.wake_filter;
   const reviewer = reviewerShape(env, parsed);
   const ask = askShape(env, parsed);
-  if (raw === 'all' || raw === 'off') return { mode: 'all', seats: {}, ...reviewer, ...ask };
+  const retest = Array.isArray(roster && roster.retest)
+    ? roster.retest.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (raw === 'all' || raw === 'off') return { mode: 'all', seats: {}, retest, ...reviewer, ...ask };
   const seats = parsed && parsed.seats && typeof parsed.seats === 'object' ? parsed.seats : {};
   const mode = parsed && parsed.mode === 'all' ? 'all' : 'actionable';
-  return { mode, seats, ...reviewer, ...ask };
+  return { mode, seats, retest, ...reviewer, ...ask };
+}
+
+function retestSeat(config, seat) {
+  const list = config && Array.isArray(config.retest) ? config.retest : [];
+  return list.some((s) => s === seat);
 }
 
 export function filterMode(config, seat) {
@@ -697,6 +705,7 @@ export function allowWake(config, seat, line, ctx) {
   if (REVIEW.has(kind) && ctx.owner === who) return { allow: true };
   if (REOPEN.has(kind) && ctx.owner === who) return { allow: true };
   if ((ctx.closed || lineClosed(line)) && survivesClose(line) && ctx.owner === who) return { allow: true };
+  if ((kind === 'merged' || kind === 'merge') && retestSeat(config, who)) return { allow: true };
   if (kind === 'ci_fail' && ctx.owner === who && currentHead(line, ctx.head, ctx)) return { allow: true };
   if (who === 'critic' && greenReason(line)) {
     if (ctx.closed || lineClosed(line) || !fullHeadSha(line) || greenSeen(state, line)) return { allow: false, reason: 'filter' };

@@ -27,6 +27,8 @@ COPY package.json server.mjs health-exit.mjs feed-read-worker.mjs presence.mjs s
 COPY config ./config
 COPY public ./public
 COPY collector ./collector
+# Optional fleet seed: house/bifrost-waves.json, if present, wins over the bundled copy.
+COPY house ./house
 # One line, the house config name:. Committed so the image COPY succeeds.
 COPY owner-name ./owner-name
 COPY docker-entrypoint.sh ./docker-entrypoint.sh
