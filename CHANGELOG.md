@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The arch1 launch check reads a board handoff as a real packet. The board posts a ready handoff as `type: packet, kind: ready` (and the same for critic_fail), and the check only accepted `type: ready`, so it returned early on every handoff even after #162 started calling it. Follow-up to #111.
+
 ## 1.0.3 — 2026-12-07
 
 - A seat whose last wake failed is tried again 15 minutes later. Before, a paused-then-resumed routine stayed marked unreachable, so every line escalated away and the seat was never woken again (forge from 2026-11-24). `WAKE_PROBE_MS` in wake-gate.mjs. #154
