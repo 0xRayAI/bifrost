@@ -1567,7 +1567,7 @@ function seatAvailability(name) {
 }
 function placeHandoff(line) {
   if (!handoffKind(line)) return { queued: false };
-  const route = routeHandoff(cardOfLine(line), seatAvailability);
+  const route = routeHandoff(cardOfLine(line), seatAvailability, line.from);
   const seat = canonSeat(route.seat);
   if (!seat || !SEAT_IDS.includes(seat)) return { queued: false };
   line.seat = seat;

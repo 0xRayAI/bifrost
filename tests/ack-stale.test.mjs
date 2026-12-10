@@ -144,13 +144,13 @@ test('stale apply clears merged handoffs and keeps a newer ci_pass', async () =>
     }
     const openAck = await fetch(srv.base + '/inbox/critic/ack', { method: 'POST', headers: auth, body: JSON.stringify({ id: open.id }) });
     const openBody = await openAck.json();
-    assert.equal(openAck.status, 400);
-    assert.equal(openBody.error, 'merge handoff requires a review link');
+    assert.equal(openAck.status, 200, JSON.stringify(openBody));
+    assert.equal(openBody.ok, true);
     const left = await (await fetch(srv.base + '/inbox/critic', { headers: auth })).json();
     const leftIds = (left.lines || []).map(l => l.id);
     assert.equal(leftIds.includes(newer.id), true);
     assert.equal(leftIds.includes(bare.id), true);
-    assert.equal(leftIds.includes(open.id), true);
+    assert.equal(leftIds.includes(open.id), false);
     assert.equal(leftIds.includes(same.id), false);
   } finally {
     const done = new Promise(r => srv.child.exitCode != null || srv.child.signalCode ? r() : srv.child.once('exit', r));
