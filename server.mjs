@@ -1656,6 +1656,8 @@ function postSeatLines(parsed, onlySeat) {
     if (s === 'builder') { const c = seatInbox['builder-cloud']; if (!c.some(x => x.id === l.id)) { const copy = { ...stored, seat: 'builder-cloud' }; c.push(copy); touched.add('builder-cloud'); fresh.push(copy); offer.push(copy); } } }
   for (const s of touched) saveSeatInbox(s);
   if (offer.length) { try { offerLines(offer); } catch { /* keep the inbox write */ } }
+  // bifrost#111: a queued ready handoff is in offer but not fresh. It still gets its card and the arch1 launch check.
+  // Same object in both lists, so includes() keeps a line already in fresh from being set up twice.
   const setup = fresh.slice();
   for (const l of offer) if (readyPacket(l) && !setup.includes(l)) setup.push(l);
   for (const l of setup) ensurePacketCard(l);
