@@ -33,6 +33,11 @@ test('a ready packet is the handoff line live-inbox posts', () => {
 test('a ready packet on the current head wakes the seat it is addressed to', () => {
   assert.equal(allowWake(on, 'critic', ready(), ctx({ head: NEW, headAt: NOW - 1000 })).allow, true);
   assert.equal(allowWake(on, 'critic', ready(), ctx({ head: NEW.slice(0, 7), headAt: NOW - 1000 })).allow, true);
+});
+
+// bifrost#111: an empty card head is deliberate. A card with no head yet cannot supersede the packet, so the wake stays.
+test('a ready packet wakes when the card has no head yet', () => {
+  assert.equal(allowWake(on, 'critic', ready(), ctx({ head: '' })).allow, true);
   assert.equal(allowWake(on, 'critic', ready(), ctx()).allow, true);
 });
 
@@ -70,7 +75,12 @@ const KEYS = Object.fromEntries(Object.entries(RAW).map(([seat, t]) => [seat, cr
 fs.mkdirSync(path.join(DATA, 'live'), { recursive: true });
 fs.writeFileSync(path.join(DATA, 'live', 'cards.json'), JSON.stringify({
   updated_ct: new Date().toISOString(),
-  cards: [{ repo: '0xRayAI/xray', number: 1234, owner: 'critic', state: 'live', stage: 'fix', packet: { raci: 'R=critic A=forge' } }],
+  cards: [
+    { repo: '0xRayAI/xray', number: 1234, owner: 'critic', state: 'live', stage: 'fix', packet: { raci: 'R=critic A=forge' } },
+    // bifrost#111: a card the board holds under another key. Routing finds it by repo#number (so the ready line can queue),
+    // but ensurePacketCard looks it up by key, so it adds the packet card only if it runs for the queued line.
+    { key: 'seed:alias-5555', repo: '0xRayAI/xray', number: 5555, owner: 'critic', state: 'live', stage: 'fix', packet: { raci: 'R=critic A=forge' } },
+  ],
 }));
 const hooks = Object.fromEntries(['critic', 'forge'].map(s => [s, { url: `${W}/${s}` }]));
 let logs = '';
@@ -119,10 +129,27 @@ test('server: a queued ready packet still offers and sends the wake once', async
   assert.equal(wakesFor('critic', row.id).length, 1, 'a repeat post does not wake twice');
 });
 
+// bifrost#161: since #159 a handoff is never placed in its sender's inbox. A ready line critic addresses to itself is
+// routed to the next seat on the card chain (A=forge), so there is no own_actor skip to log; the author still is not woken.
 test('server: the author of a ready line is not woken by it', async () => {
   const row = ready({ id: 'handoff:0xrayai/xray#1234:ready:dddddddd44444444', sha: 'dddddddd44444444', from: 'critic', to: 'critic', t_ct: new Date().toISOString() });
-  await post(row);
-  await quiet(400);
+  const placed = await post(row);
+  assert.equal(placed.seat, 'forge', 'routed past the sender to the next seat (#159)');
+  assert.ok(await until(() => wakesFor('forge', row.id).length === 1), logs);
+  await quiet(300);
   assert.equal(wakesFor('critic', row.id).length, 0, logs);
-  assert.match(logs, /wake: skip critic own_actor handoff:0xrayai\/xray#1234:ready:dddddddd44444444/);
+  assert.equal(wakesFor('forge', row.id).length, 1, logs);
+});
+
+// bifrost#111: a queued ready handoff (seat busy, behind = true) still gets its card ensured.
+test('server: a queued ready packet still gets its packet card ensured', async () => {
+  const disk = () => JSON.parse(fs.readFileSync(path.join(DATA, 'live', 'cards.json'), 'utf8')).cards;
+  const before = disk().length;
+  const sha = 'eeeeeee5555555555555555555555555555555ee';
+  const row = ready({ id: 'handoff:0xrayai/xray#5555:ready:' + sha, number: 5555, sha, url: 'https://github.com/0xRayAI/xray/pull/5555', t_ct: new Date().toISOString() });
+  const placed = await post(row);
+  assert.equal(placed.queued, true, 'critic is still in its turn, so the line queues');
+  assert.ok(await until(() => disk().some(c => c.born === 'packet' && String(c.repo).toLowerCase() === '0xrayai/xray' && Number(c.number) === 5555)), JSON.stringify(disk()));
+  assert.equal(disk().length, before + 1);
+  assert.ok(await until(() => wakesFor('critic', row.id).length === 1), logs);
 });

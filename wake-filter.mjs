@@ -101,6 +101,8 @@ function currentHead(line, head, ctx) {
   // An empty sha is not a superseded head. That ci_fail wakes.
   if (!sha) return true;
   const cur = String(head || '').trim().toLowerCase();
+  // bifrost#111: an empty card head is deliberate and fails open. A card the board has not stamped with a head yet
+  // (a new pull, or a card born from a packet, which carries no sha) cannot supersede anything (#83, #91 "A missing head stays open").
   if (!cur) return true;
   if (sha === cur || cur.startsWith(sha) || sha.startsWith(cur)) return true;
   return !staleHead(line, { ...(ctx || {}), head: cur });
