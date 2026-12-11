@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The wake filter docs name the roster `retest` list. A seat on `retest` wakes on every merge line even when it does not own the card. The key is opt-in, the committed roster leaves it empty, and each listed seat costs one wake per fleet merge. Follow-up to #141. #156
 - The arch1 launch check reads a board handoff as a real packet. The board posts a ready handoff as `type: packet, kind: ready` (and the same for critic_fail), and the check only accepted `type: ready`, so it returned early on every handoff even after #162 started calling it. Follow-up to #111.
 
 ## 1.0.3 — 2026-12-07
