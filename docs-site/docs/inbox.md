@@ -39,6 +39,8 @@ A nudge writes `nudge_level` and `nudged_at`. It does not change `t_ct`. The lin
 
 A routed ask is a line with `ask: true`. A needle hit sets `routed_by` to `needle`. A review request sets `routed_by` to `kind`. That flag wakes the seat. The wake does not look for `@seat` in the title. `wake_filter.wake_on_ask` set to `false`, or `SEAT_WAKE_ON_ASK=0`, turns it off. A per-seat map such as `{"critic": false}` turns it off for that seat. The default is on. A new head still does not wake by itself.
 
+`retest` is an opt-in list of seat ids at the top level of `collector/fleet-roster.json`, beside `seats`. A seat on that list wakes on every `merge` and `merged` line, even when it does not own the card. The committed roster leaves `retest` empty, so no seat wakes this way by default. Each listed seat costs one wake per fleet merge.
+
 A line already stored is not re-read when this config changes. The body is not on the line. The filter applies to new lines only.
 
 ## One login, one seat
