@@ -32,9 +32,11 @@ export function realPacketKind(line) {
   const type = String(line.type || '').toLowerCase().replace(/[\s-]+/g, '_');
   const reason = String(line.reason || '').toLowerCase();
   if (type === 'nudge' || reason.startsWith('nudge')) return null;
-  if (type === 'dispatch') return 'dispatch';
-  if (type === 'ready') return 'ready';
-  if (type === 'critic_fail') return 'critic_fail';
+  // The board posts a handoff as type packet with the verdict in kind (live-inbox --handoff), so read kind there.
+  const kind = type === 'packet' ? String(line.kind || '').toLowerCase().replace(/[\s-]+/g, '_') : type;
+  if (kind === 'dispatch') return 'dispatch';
+  if (kind === 'ready') return 'ready';
+  if (kind === 'critic_fail') return 'critic_fail';
   if (reason.includes('critic fail') || reason.includes('critic_fail')) return 'critic_fail';
   return null;
 }
