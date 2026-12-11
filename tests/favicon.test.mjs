@@ -73,6 +73,13 @@ test('gated board serves the favicon without a session, and the login page links
       assert.ok(buf.length > 0, p + ' empty');
       assert.ok(buf.subarray(0, 4).equals(PNG), p + ' not a png');
     }
+
+    // Only GET and HEAD reach the favicon. Another method gets the 405 guard.
+    const head = await fetch(srv.base + '/favicon.png', { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    const post = await fetch(srv.base + '/favicon.png', { method: 'POST' });
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get('allow'), 'GET, HEAD');
   } finally {
     await stop(srv.child);
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });

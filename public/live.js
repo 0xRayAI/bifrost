@@ -134,7 +134,7 @@
     });
   }
 
-  /* Same mapping as render_mesh.resolve_nodes: which two nodes a ping travels between. */
+  /* Maps a seat, alias, or board name to the node drawn for it, or the fallback when none matches. resolveNodes uses it for both ends of a ping. */
   function drawnNode(name, fallback) {
     var mesh = root.LiveMesh || {};
     var table = mesh.NODE_KEY || {};

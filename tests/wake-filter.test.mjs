@@ -1,7 +1,7 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createWakeState, gateLine, noteSent, recordFlush, viewLine, wakeConfig } from '../wake-gate.mjs';
-import { allowWake, commitWake, owedSeat, readWakeFilter, filterMode, criticGreenLine, dumpGreenHeads, restoreGreenHeads, rememberGreen, githubHeadRuns, createCriticHeads, greenSeen, assignCloudRaci, RETURN_REASON } from '../wake-filter.mjs';
+import { allowWake, commitWake, isStationWake, owedSeat, readWakeFilter, filterMode, criticGreenLine, dumpGreenHeads, restoreGreenHeads, rememberGreen, githubHeadRuns, createCriticHeads, greenSeen, assignCloudRaci, RETURN_REASON } from '../wake-filter.mjs';
 import { clearStallFired } from '../governor.mjs';
 
 const NOW = 1_700_000_000_000;
@@ -657,4 +657,26 @@ test('a retest seat wakes on a merge it does not own', () => {
   assert.equal(allowWake(retest, 'seat-a', merged, ctx({ owner: 'forge', closed: true })).allow, true);
   assert.equal(allowWake(retest, 'seat-b', merged, ctx({ owner: 'forge', closed: true })).allow, false);
   assert.equal(allowWake(retest, 'seat-a', line({ type: 'issue_comment', title: 'hello' }), ctx({ owner: 'forge' })).allow, false);
+});
+
+test('one station helper serves the filter, the gate, and the woken key', async () => {
+  const gate = await import('../wake-gate.mjs');
+  assert.equal(gate.isStationWake, isStationWake);
+  const byKind = { id: 'x', type: 'nudge', kind: 'station' };
+  const byId = { id: 'nudge:station:seat-a:2026-11-30', type: 'nudge', kind: 'nudge' };
+  const comment = { id: 'c', type: 'issue_comment', repo: 'acme/one', number: 1 };
+  assert.equal(isStationWake(byKind), true);
+  assert.equal(isStationWake(byId), true);
+  assert.equal(isStationWake(comment), false);
+  assert.equal(isStationWake(null), false);
+  assert.equal(isStationWake('station'), false);
+  // The woken key skips exactly what the helper names.
+  assert.equal(gate.wokenItemKey('seat-a', byKind), '');
+  assert.equal(gate.wokenItemKey('seat-a', byId), '');
+  assert.equal(gate.wokenItemKey('seat-a', comment), 'seat-a|c');
+  // The filter treats the same line as a station line: one wake an hour, and a second inside that hour is held.
+  const c = ctx();
+  assert.equal(allowWake(on, 'seat-a', byId, c).allow, true);
+  commitWake(c.state, 'seat-a', byId, NOW);
+  assert.equal(allowWake(on, 'seat-a', byId, c).allow, false);
 });

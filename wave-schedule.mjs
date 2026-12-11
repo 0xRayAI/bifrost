@@ -803,6 +803,12 @@ export function acceptWaveCards(incoming, existing, opts = {}) {
 }
 
 /** House file first (OP-PROC). The bundled copy beside the server is what the image can read. */
+/** 'house' when the seed file sits in a directory named house (the shipped copy or the fleet's own tree), else 'bundled'. */
+export function waveSeedSource(file) {
+  const dir = String(file || '') ? path.basename(path.dirname(String(file))) : '';
+  return dir === 'house' ? 'house' : 'bundled';
+}
+
 export function resolveWaveSeed(appDir, env = {}, exists = () => false) {
   if (env.BIFROST_WAVE_SEED) return env.BIFROST_WAVE_SEED;
   const shipped = path.join(appDir, 'house', 'bifrost-waves.json');

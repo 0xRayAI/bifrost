@@ -85,9 +85,11 @@ function ownerPrompt(line) {
   return kind === 'prompt' || kind === 'seat_prompt';
 }
 
-function stationLine(line) {
-  const kind = kindOf(line);
-  return kind === 'station' || String(line && line.id || '').startsWith('nudge:station:');
+// The one station-line check. Station lines are the `nudge:station:<seat>:<date>` reminders, kind station.
+export function isStationWake(line) {
+  if (!line || typeof line !== 'object') return false;
+  if (kindOf(line) === 'station') return true;
+  return String(line.id || '').startsWith('nudge:station:');
 }
 
 function cancelled(line) {
@@ -184,7 +186,7 @@ function capBook(book) {
 
 // Per seat. Written from noteSent after the webhook succeeds, not at enqueue.
 export function markDelivered(state, seat, line) {
-  if (!state || !line || stationLine(line)) return;
+  if (!state || !line || isStationWake(line)) return;
   const who = String(seat || line.seat || '').toLowerCase();
   if (!who) return;
   const book = slots(state).delivered;
@@ -205,7 +207,7 @@ export function markDelivered(state, seat, line) {
 }
 
 function alreadyDelivered(state, seat, line) {
-  if (!state || !line || stationLine(line) || !state.delivered) return false;
+  if (!state || !line || isStationWake(line) || !state.delivered) return false;
   const who = String(seat || line.seat || '').toLowerCase();
   if (!who) return false;
   const book = state.delivered;
@@ -626,7 +628,7 @@ function stationOpen(state, seat, now) {
 export function commitWake(state, seat, line, now) {
   const book = slots(state);
   const who = String(seat || '').toLowerCase();
-  if (stationLine(line)) book.stationAt.set(who, now);
+  if (isStationWake(line)) book.stationAt.set(who, now);
   if (who === 'critic' && greenReason(line)) rememberGreen(state, line);
 }
 
@@ -681,7 +683,7 @@ export function allowWake(config, seat, line, ctx) {
   if (dropBeforePost(state, who, line, ctx || {})) return { allow: false, reason: 'filter' };
   if (filterMode(config, who) === 'all') return { allow: true };
   const now = ctx.now;
-  if (stationLine(line)) return stationOpen(state, who, now) ? { allow: true } : { allow: false, reason: 'filter' };
+  if (isStationWake(line)) return stationOpen(state, who, now) ? { allow: true } : { allow: false, reason: 'filter' };
   const kind = kindOf(line);
   // A needs_human line to a seat wakes once per card. A line addressed to a human does not wake a bot.
   // The shared fired set is cleared when that line is acked or the card closes, so later work can ring again.
