@@ -4674,9 +4674,8 @@ async function handle(req, res) {
     activityEvent(line);
     observeTurn(seat, d.kind, d.action);
     seq++; header = mergedHeader(); fullDirty = true;
-    const receipt = { ok: true };
-    if (d.kind === 'prompt') receipt.id = line.id;
-    return json(req, res, 202, receipt);
+    // Every stored line gets its id back, so the caller can tell which line was written. A folded cloud finish stores nothing and returns {ok:true} above.
+    return json(req, res, 202, { ok: true, id: line.id });
   }
 
   if (p === '/activity/ingest') {   // box uploader (X-Live-Ingest = ingest secret): a JSONL batch of activity lines for any fleet seat
