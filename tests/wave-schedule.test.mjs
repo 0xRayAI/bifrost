@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PLAN_EXPIRE_MS, PLAN_TITLE, resolveWaveSeed, scheduleWaves, waveStatus,
+  PLAN_EXPIRE_MS, PLAN_TITLE, resolveWaveSeed, scheduleWaves, waveSeedSource, waveStatus,
 } from '../wave-schedule.mjs';
 import * as waves from '../wave-schedule.mjs';
 
@@ -113,4 +113,14 @@ test('healthz reports the loaded wave seed stamp', () => {
 test('the image copies the house directory so a shipped seed can be read', () => {
   const docker = fs.readFileSync(path.join(APP, 'Dockerfile'), 'utf8');
   assert.equal(/^\s*COPY house \.\/house\s*$/m.test(docker), true);
+});
+
+test('waveSeedSource names a seed file in a house directory, and any other file is bundled', () => {
+  assert.equal(waveSeedSource(path.join(APP, 'house', 'bifrost-waves.json')), 'house');
+  assert.equal(waveSeedSource(path.join(path.dirname(APP), 'house', 'bifrost-waves.json')), 'house');
+  assert.equal(waveSeedSource(path.join(APP, 'bifrost-waves.json')), 'bundled');
+  assert.equal(waveSeedSource(path.join(APP, 'warehouse', 'bifrost-waves.json')), 'bundled');
+  assert.equal(waveSeedSource('bifrost-waves.json'), 'bundled');
+  assert.equal(waveSeedSource(''), 'bundled');
+  assert.equal(waveSeedSource(undefined), 'bundled');
 });

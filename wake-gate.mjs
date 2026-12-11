@@ -14,7 +14,8 @@
 // stored and not rung for that seat. Other seats still wake. Packet R still rings the opener.
 // dumpBreaker / restoreBreaker write the comment counts and the pause so a restart can reload them.
 
-import { markDelivered } from './wake-filter.mjs';
+import { isStationWake, markDelivered } from './wake-filter.mjs';
+export { isStationWake };
 export const ROLLING_HOUR_MS = 60 * 60 * 1000;
 const COMMENT = new Set(['pr_comment', 'issue_comment', 'review_comment', 'comment']);
 export const SEAT_COMMENT_LIMIT = 3;
@@ -134,7 +135,7 @@ export function wokenItemKey(seat, line) {
   const who = String(seat || '').trim().toLowerCase();
   if (!who || !line) return '';
   const kind = typeOf(line);
-  if (kind === 'station' || String(line.id || '').startsWith('nudge:station:')) return '';
+  if (isStationWake(line)) return '';
   const repo = String(line.repo || '').trim().toLowerCase();
   const n = Number(line.number);
   const sha = shaOf(line).toLowerCase();
@@ -277,12 +278,6 @@ function authorIndex(rows, idxs) {
 
 // Routed seat, then handoff `to`, then the card owner, then the default seat for an unassigned issue.
 // Blinky keeps the inbox copy for an unassigned issue and for a comment the author also received.
-export function isStationWake(line) {
-  if (!line || typeof line !== 'object') return false;
-  if (String(line.kind || '').trim().toLowerCase() === 'station') return true;
-  return String(line.id || '').startsWith('nudge:station:');
-}
-
 export function classifyBatch(lines, ctx = {}) {
   const ownerOf = typeof ctx.owner === 'function' ? ctx.owner : () => '';
   const rows = (Array.isArray(lines) ? lines : []).filter(Boolean).map(line => ({ line, seat: seatOf(line) }));

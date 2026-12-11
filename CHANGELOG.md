@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A ping whose two ends are the same node is a ring on that node. A ping between two names the board does not draw is now a ring on GitHub. Before, it was drawn as a hop from GitHub to Railway. #139
+- The wave seed counts a settled card that has left the board as closed, and the image ships `house/` so a shipped seed is read first. When every seeded wave is done, the board raises one next-seed plan card for the coordinator to write the next seed. After that replan it expires, and the schedule stays quiet. #145
+- A seat may post its own station reminder through `POST /inbox`. That line wakes the seat it names, because station lines skip the own-actor check. Only the exact reminder shape for that seat is accepted. #143
+- One helper, `isStationWake`, decides whether a line is a station line. The wake filter, the wake gate, and the woken-item key all use it. #143
 - The arch1 launch check reads a board handoff as a real packet. The board posts a ready handoff as `type: packet, kind: ready` (and the same for critic_fail), and the check only accepted `type: ready`, so it returned early on every handoff even after #162 started calling it. Follow-up to #111.
 
 ## 1.0.3 — 2026-12-07
