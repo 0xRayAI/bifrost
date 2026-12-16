@@ -575,9 +575,9 @@ button:hover { border-color: var(--control-hover); }
     #meshPanel > .fold-body { flex: 1 1 auto; min-height: 0; max-height: none; overflow: auto; }
     #cardsFold:not(.collapsed) { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
     #waveBody { max-height: none; flex: 1 1 auto; min-height: 220px; overflow-y: auto; }
-    #cardGroup { flex: none; width: auto; align-self: center; margin: 0; white-space: nowrap; font-size: 11px; font-weight: 650; line-height: 1.2; padding: 3px 8px; background: transparent; color: var(--text); border: 0; border-radius: 6px; }
-    #cardGroup:hover { background: var(--log-hover); }
-    #cardGroup[aria-pressed="true"] { color: var(--teal); }
+    #cardGroup, #cardLane { flex: none; width: auto; align-self: center; margin: 0; white-space: nowrap; font-size: 11px; font-weight: 650; line-height: 1.2; padding: 3px 8px; background: transparent; color: var(--text); border: 0; border-radius: 6px; }
+    #cardGroup:hover, #cardLane:hover { background: var(--log-hover); }
+    #cardGroup[aria-pressed="true"], #cardLane[aria-pressed="true"] { color: var(--teal); }
 #log { list-style: none; margin: 0; padding: 0; max-height: 16rem; overflow: auto; }
 #log li { display: grid; grid-template-columns: 18ch 7ch 1fr; gap: 8px; padding: 3px 0; border-top: 1px solid var(--hairline); cursor: pointer; }
 #log li:first-child { border-top: 0; }
@@ -663,6 +663,7 @@ footer a { color: var(--foot); }
       <div class="fold-bar">
         <button class="fold-head" type="button" aria-expanded="true"><span>Cards</span><span class="fold-sum" id="cardsSum"></span></button>
         <button id="cardGroup" type="button" aria-pressed="false" title="Group cards by agent">By agent</button>
+        <button id="cardLane" type="button" aria-pressed="false" title="Group cards by lane">By lane</button>
       </div>
       <div class="fold-body wave-body" id="waveBody"></div>
     </div>
@@ -1549,11 +1550,20 @@ footer a { color: var(--foot); }
   }
 
   function readCardGroup() {
-    try { return localStorage.getItem('bifrost-card-group') === 'agent' ? 'agent' : 'status'; } catch (e) { return 'status'; }
+    try {
+      var v = localStorage.getItem('bifrost-card-group');
+      if (v === 'agent' || v === 'lane') return v;
+    } catch (e) {}
+    return 'status';
   }
   function paintCardGroup() {
-    var btn = $('cardGroup'); if (!btn) return;
-    btn.setAttribute('aria-pressed', readCardGroup() === 'agent' ? 'true' : 'false');
+    var btn = $('cardGroup'); if (btn) btn.setAttribute('aria-pressed', readCardGroup() === 'agent' ? 'true' : 'false');
+    var laneBtn = $('cardLane'); if (laneBtn) laneBtn.setAttribute('aria-pressed', readCardGroup() === 'lane' ? 'true' : 'false');
+  }
+  function cardLaneOf(c) {
+    var v = String(c && c.lane || '').trim().toLowerCase();
+    if (v === 'product' || v === 'growth' || v === 'knowledge' || v === 'intake' || v === 'credible' || v === 'budget') return v;
+    return 'product';
   }
   function renderWave(force) {
     wb.group = readCardGroup();
@@ -1812,7 +1822,27 @@ footer a { color: var(--foot); }
       var du = wbEl('ul', open ? 'wcards done' : 'wcards done collapsed');
       cs.sort(byBeat).forEach(function (c) { du.appendChild(card(c)); }); body.appendChild(du);
     }
-    if (!countedView && wb.group === 'agent') {
+    if (!countedView && wb.group === 'lane') {
+      var laneNames = ['product', 'growth', 'knowledge', 'intake', 'credible', 'budget'];
+      var laneLabel = { product: 'Product', growth: 'Growth', knowledge: 'Knowledge', intake: 'Intake', credible: 'Credible', budget: 'Budget' };
+      var byLane = {};
+      rest.forEach(function (c) {
+        var name = cardLaneOf(c);
+        (byLane[name] = byLane[name] || []).push(c);
+        if (laneNames.indexOf(name) < 0) laneNames.push(name);
+      });
+      laneNames.forEach(function (s) {
+        var list = byLane[s] || [];
+        if (!list.length) return;
+        var buckets = { waiting: [], review: [], held: [], parked: [], done: [] };
+        list.forEach(function (c) { buckets[c._bucket || L.cardBucket(c)].push(c); });
+        body.appendChild(wbEl('div', 'wgroup', laneLabel[s] || s));
+        ['waiting', 'review', 'held', 'parked'].forEach(function (b) {
+          paintOpen(buckets[b].sort(byBeat), 'lane:' + s + ':' + b, bucketName[b] + ' (' + buckets[b].length + ')');
+        });
+        paintDone(buckets.done, 'lane:' + s);
+      });
+    } else if (!countedView && wb.group === 'agent') {
       var seats = [], bySeat = {};
       L.boardGroups(rest, cardSeat).forEach(function (g) { seats.push(g.name); bySeat[g.name] = g.cards; });
       seats.sort(function (a, b) { return String(L.LABEL[a] || a).localeCompare(String(L.LABEL[b] || b)); });
@@ -2308,6 +2338,13 @@ footer a { color: var(--foot); }
   var cardGroupBtn = $('cardGroup');
   if (cardGroupBtn) cardGroupBtn.addEventListener('click', function () {
     var next = readCardGroup() === 'agent' ? 'status' : 'agent';
+    try { localStorage.setItem('bifrost-card-group', next); } catch (e) {}
+    wb.key = '';
+    renderWave(true);
+  });
+  var cardLaneBtn = $('cardLane');
+  if (cardLaneBtn) cardLaneBtn.addEventListener('click', function () {
+    var next = readCardGroup() === 'lane' ? 'status' : 'lane';
     try { localStorage.setItem('bifrost-card-group', next); } catch (e) {}
     wb.key = '';
     renderWave(true);
