@@ -310,6 +310,16 @@ test('a shed row at the 7-day cap is acked and a younger open row is unshed (#71
   assert.match(src, /Date\.parse\(l\.t_ct\) < cut/);
 });
 
+test('a shed nudge and a shed station line are acked, not put back on the queue (#71)', () => {
+  const now = Date.parse('2026-11-10T12:00:00Z');
+  const nudge = line('n', { type: 'nudge', kind: 'line', number: 742, shed: true, t: '2026-11-10T11:00:00Z' });
+  const station = line('s', { type: 'nudge', kind: 'station', repo: '', number: 0, shed: true, t: '2026-11-10T10:00:00Z' });
+  const work = line('w', { type: 'issue_comment', number: 10, shed: true, t: '2026-11-10T11:30:00Z' });
+  const result = settleShed([nudge, station, work], { now, ttlMs: 24 * 3600 * 1000, isSettled: () => false });
+  assert.deepEqual(result.settled.map((row) => row.id).sort(), ['n', 's']);
+  assert.deepEqual(result.unshed.map((row) => row.id), ['w']);
+});
+
 test('postpone drops the row until the card stage arrives and does not block station', () => {
   const ask = line('issue:741', { type: 'issue_open', number: 741, t: '2026-11-13T02:00:00Z', postpone_phase: 'fix' });
   const nudge = line('nudge:741', { type: 'nudge', number: 741, t: '2026-11-12T00:00:00Z', postpone_phase: 'fix' });
