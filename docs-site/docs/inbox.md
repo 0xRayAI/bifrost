@@ -19,7 +19,7 @@ A live card with no beat for `NUDGE_L1_S` (default 3600) sends one L1 inbox line
 
 The station nudge is `nudge:station:<seat>:<Chicago date>`. The hour guard is still weekdays, America/Chicago, 7:30 through 17:30. A later hour the same day updates that row. The sentence is to run station and re-read OP-PROC. Ack only after the re-read. A pulsar line is the station card and is not acked from chat.
 
-A seat may post a station reminder with `POST /inbox` and its seat key. The board accepts only the exact reminder shape: type `nudge`, kind `station`, the sentence above, no repo or sha, and an id of `nudge:station:<seat>:<date>`. `from` must be the posting seat. The seat in the id is the seat that is woken, and it may be another seat. That line wakes the seat it names, because station lines are exempt from the own-actor skip.
+A seat may post a station reminder with `POST /inbox` and its seat key. The board accepts only the exact reminder shape: type `nudge`, kind `station`, the sentence above, no repo or sha, and an id of `nudge:station:<seat>:<date>`. `from` must be the posting seat. The seat in the id is the seat that is woken, and it may be another seat. That line wakes the seat it names, including when the posting seat is that seat, because station lines are exempt from the own-actor skip.
 
 A comment is a beat on the card. It does not open a second card. `@arch10x` is the arch1 needle. A bare `@arch1` does not route.
 

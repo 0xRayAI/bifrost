@@ -330,7 +330,10 @@ export function settleShed(lines, opts = {}) {
     if (!line || line.shed !== true || skip(line)) { out.push(line); continue; }
     const t = Date.parse(line.t_ct);
     const aged = Number.isFinite(t) && now - t >= ttlMs;
-    if (aged || isSettled(line)) {
+    const type = String(line.type || '').toLowerCase();
+    const kind = String(line.kind || '').toLowerCase();
+    // A shed nudge or station line is a beat, not work. Ack it. Do not put it back on the queue.
+    if (aged || isSettled(line) || type === 'nudge' || kind === 'station') {
       settled.push(line);
       out.push(line);
       continue;
