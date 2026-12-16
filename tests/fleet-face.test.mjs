@@ -81,8 +81,11 @@ test('the committed roster is this deploy, and the page sources do not repeat a 
   assert.equal(face.roles.operator, 'forge');
   assert.equal(face.roles.review, 'critic');
   assert.deepEqual(face.station, ['forge', 'critic', 'blinky', 'arch1']);
-  assert.equal(face.spec.wordmark, false);
-  assert.deepEqual(face.spec.avatars, []);
+  assert.equal(face.spec.wordmark, true);
+  assert.deepEqual(face.spec.avatars, ['blinky', 'critic', 'forge', 'near', 'herald', 'arch1']);
+  assert.equal(face.spec.glyphs.lookout, '🔭');
+  assert.equal(face.spec.glyphs.rivet, '🔩');
+  assert.equal(face.spec.layout.sats.lookout[0], 820);
   assert.equal(face.spec.owner, 'owner');
   assert.equal(face.spec.outside_logins['arch10x[bot]'], 'arch1');
   assert.equal(face.spec.name, 'Bifrost');
@@ -165,13 +168,54 @@ test('LIVE_SEAT_IDS replaces the roster station list, and a layout file is opt-i
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('portraits are ids from LIVE_AVATAR_DIR only', () => {
+test('portraits come from config/avatars by default, and LIVE_AVATAR_DIR still wins', () => {
   const face = loadFleetFace({
     root: APP,
     owner: 'Blaze',
-    env: { LIVE_AVATAR_DIR: path.join(APP, 'config', 'avatars'), LIVE_SEAT_IDS: 'blinky,near,absent' },
+    env: { LIVE_SEAT_IDS: 'blinky,near,absent' },
   });
   assert.deepEqual(face.spec.avatars, ['blinky', 'near', 'blaze']);
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-avatars-'));
+  fs.writeFileSync(path.join(other, 'blinky.png'), 'x');
+  const override = loadFleetFace({
+    root: APP,
+    owner: 'Blaze',
+    env: { LIVE_AVATAR_DIR: other, LIVE_SEAT_IDS: 'blinky,near,absent' },
+  });
+  assert.deepEqual(override.spec.avatars, ['blinky']);
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-avatars-empty-'));
+  const none = loadFleetFace({
+    root: APP,
+    owner: 'Blaze',
+    env: { LIVE_AVATAR_DIR: empty, LIVE_SEAT_IDS: 'blinky,near' },
+  });
+  assert.deepEqual(none.spec.avatars, []);
+  fs.rmSync(other, { recursive: true, force: true });
+  fs.rmSync(empty, { recursive: true, force: true });
+});
+
+test('GET /avatars/forge.png is served from config/avatars without LIVE_AVATAR_DIR', async () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-avatar-http-'));
+  const srv = start(data);
+  try {
+    await srv.ready;
+    const ok = await fetch(srv.base + '/avatars/forge.png');
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get('content-type') || '', /image\/png/);
+    const body = Buffer.from(await ok.arrayBuffer());
+    assert.ok(body.length > 32);
+    assert.deepEqual([...body.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+    const missing = await fetch(srv.base + '/avatars/lookout.png');
+    assert.equal(missing.status, 404);
+    const spec = await (await fetch(srv.base + '/fleet.js')).text();
+    assert.match(spec, /"avatars":\[/);
+    assert.match(spec, /"forge"/);
+    assert.match(spec, /"glyphs":\{/);
+    assert.match(spec, /lookout/);
+  } finally {
+    await stop(srv.child);
+    fs.rmSync(data, { recursive: true, force: true });
+  }
 });
 
 test('GET /healthz lists seat ids for the fleet and no launch fields for a fleet without that seat', async () => {

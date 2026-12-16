@@ -19,6 +19,8 @@ A live card with no beat for `NUDGE_L1_S` (default 3600) sends one L1 inbox line
 
 The station nudge is `nudge:station:<seat>:<Chicago date>`. The hour guard is still weekdays, America/Chicago, 7:30 through 17:30. A later hour the same day updates that row. The sentence is to run station and re-read OP-PROC. Ack only after the re-read. A pulsar line is the station card and is not acked from chat.
 
+A seat may post a station reminder with `POST /inbox` and its seat key. The board accepts only the exact reminder shape: type `nudge`, kind `station`, the sentence above, no repo or sha, and an id of `nudge:station:<seat>:<date>`. `from` must be the posting seat. The seat in the id is the seat that is woken, and it may be another seat. That line wakes the seat it names, because station lines are exempt from the own-actor skip.
+
 A comment is a beat on the card. It does not open a second card. `@arch10x` is the arch1 needle. A bare `@arch1` does not route.
 
 ## What wakes a seat
@@ -36,6 +38,8 @@ A new head on an open pull does not wake the reviewer by itself. The author owes
 A nudge writes `nudge_level` and `nudged_at`. It does not change `t_ct`. The line keeps the time it arrived. The reminder is the level and `nudged_at`.
 
 A routed ask is a line with `ask: true`. A needle hit sets `routed_by` to `needle`. A review request sets `routed_by` to `kind`. That flag wakes the seat. The wake does not look for `@seat` in the title. `wake_filter.wake_on_ask` set to `false`, or `SEAT_WAKE_ON_ASK=0`, turns it off. A per-seat map such as `{"critic": false}` turns it off for that seat. The default is on. A new head still does not wake by itself.
+
+`retest` is an opt-in list of seat ids at the top level of `collector/fleet-roster.json`, beside `seats`. A seat on that list wakes on every `merge` and `merged` line, even when it does not own the card. The committed roster leaves `retest` empty, so no seat wakes this way by default. Each listed seat costs one wake per fleet merge.
 
 A line already stored is not re-read when this config changes. The body is not on the line. The filter applies to new lines only.
 

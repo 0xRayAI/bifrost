@@ -19,11 +19,11 @@ import { seatPresence, presentSeat, foldSeatTouch, fleetConfigOf, configuredRost
 import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateItem, workEventToItem, cardNoNudge, workItemNewer } from './source.mjs';
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
-import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves } from './wave-schedule.mjs';
+import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource } from './wave-schedule.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
 import { configureWorkTrack, acceptCursorWebhook, appendWake, applyCloudOwners, boardCloudAgents, canonSeatToken, cloudIdsAlias, cloudTurnId, deriveTrackFromDir, displaySeat, isPacket, loadSeatAgentMap, openCloudTurns, readJsonl, readWakeRows, safePrUrl, seatForAgentId, stampCloudMesh, stampCriticCloud, stampWorkCards, activityKeepsNudge, mentionedCard, toToken } from './worktrack.mjs';
-import { wakeConfig, createWakeState, classifyBatch, gateLine, recordFlush, releaseDue, releaseForTurn, publicStats, fullStats, restoreWakeBook, viewLine, defaultIssueSeat, actorSeat, dumpBreaker, restoreBreaker, loadWoken, dumpWoken, nextLineNudge, releaseWaking, escalateTarget, pickLiveSeat, wakeUnreachable } from './wake-gate.mjs';
+import { wakeConfig, createWakeState, classifyBatch, gateLine, recordFlush, releaseDue, releaseForTurn, publicStats, fullStats, restoreWakeBook, viewLine, defaultIssueSeat, actorSeat, isStationWake, dumpBreaker, restoreBreaker, loadWoken, dumpWoken, nextLineNudge, releaseWaking, escalateTarget, pickLiveSeat, wakeUnreachable, wakeProbeDue } from './wake-gate.mjs';
 import { readWakeFilter, allowWake, owedSeat, commitWake, readyPacket, greenSeen, rememberGreen, dumpGreenHeads, restoreGreenHeads, lineClosed, createCriticHeads } from './wake-filter.mjs';
 import { appendDoorbell, criticHeads, loadChatDoorbells, postSeatMessage, seatMessage } from './chat-doorbell.mjs';
 const COLLECTOR_DIR_EARLY = () => path.join(path.dirname(fileURLToPath(import.meta.url)), 'collector');
@@ -39,8 +39,9 @@ import { applySchedule, normalizeFleetMode, normalizeFleetRoute, scheduleBoundar
 import { createBatch } from './pr-batch.mjs';
 import { idsToAck, idsToAckOnClose } from './ci-clear.mjs';
 import { stationDue } from './station-tick.mjs';
-import { loadFleetFace } from './fleet-face.mjs';
+import { loadFleetFace, avatarDirOf } from './fleet-face.mjs';
 import { liveLine, backlogOf, nudgeTargets, markShed, settleShed, shedTtlMs, staleSweepIds, stillPostponed } from './inbox-queue.mjs';
+import { feedCap, newestEvents } from './feed-read-worker.mjs';
 const CI_NODES = loadCiNodes();
 const batch = createBatch();
 
@@ -132,8 +133,8 @@ for (const f of fs.readdirSync(PUB)) {
   if (!TYPES[ext]) continue;
   STATIC.set('/' + f, { type: TYPES[ext], body: fs.readFileSync(path.join(PUB, f)) });
 }
-// Portraits: only a directory this deploy names (LIVE_AVATAR_DIR). The image does not serve a baked-in team.
-const AVATAR_DIR = String(process.env.LIVE_AVATAR_DIR || '').trim();
+// Portraits: LIVE_AVATAR_DIR, or config/avatars when that directory exists.
+const AVATAR_DIR = avatarDirOf({ env: process.env, root: path.dirname(fileURLToPath(import.meta.url)) });
 if (AVATAR_DIR && fs.existsSync(AVATAR_DIR)) for (const f of fs.readdirSync(AVATAR_DIR)) {
   if (/^[a-z0-9._-]+\.png$/i.test(f)) STATIC.set('/avatars/' + f.toLowerCase(), { type: 'image/png', body: fs.readFileSync(path.join(AVATAR_DIR, f)) });
 }
@@ -517,7 +518,9 @@ function seatUnreachable(seat) {
   const id = canonSeat(seat);
   if (!id || !SEAT_WEBHOOKS[id]) return false;
   const health = wakeHealth()[id];
-  return health === 'disabled' || health === 'no_key' || health === 'fail';
+  if (health !== 'disabled' && health !== 'no_key' && health !== 'fail') return false;
+  if (health !== 'no_key' && wakeProbeDue(wakeQ.get(id)?.status)) return false;   // probe again after WAKE_PROBE_MS
+  return true;
 }
 function escalateLine(from, line, why) {
   if (!line || typeof line !== 'object') return '';
@@ -703,7 +706,7 @@ function offerLines(lines) {
     if (!seat || !SEAT_WEBHOOKS[seat]) continue;
     if (cfg.paused) { recordSkip(seat, w.line, 'paused'); continue; }
     const actor = actorSeat(w.line, ctx);
-    if (actor && actor === seat && String(w.line.reason || '').trim().toLowerCase() !== 'packet r') {
+    if (actor && actor === seat && String(w.line.reason || '').trim().toLowerCase() !== 'packet r' && !isStationWake(w.line)) {
       recordSkip(seat, w.line, 'own_actor');
       continue;
     }
@@ -1567,7 +1570,7 @@ function seatAvailability(name) {
 }
 function placeHandoff(line) {
   if (!handoffKind(line)) return { queued: false };
-  const route = routeHandoff(cardOfLine(line), seatAvailability);
+  const route = routeHandoff(cardOfLine(line), seatAvailability, line.from);
   const seat = canonSeat(route.seat);
   if (!seat || !SEAT_IDS.includes(seat)) return { queued: false };
   line.seat = seat;
@@ -1656,6 +1659,8 @@ function postSeatLines(parsed, onlySeat) {
     if (s === 'builder') { const c = seatInbox['builder-cloud']; if (!c.some(x => x.id === l.id)) { const copy = { ...stored, seat: 'builder-cloud' }; c.push(copy); touched.add('builder-cloud'); fresh.push(copy); offer.push(copy); } } }
   for (const s of touched) saveSeatInbox(s);
   if (offer.length) { try { offerLines(offer); } catch { /* keep the inbox write */ } }
+  // bifrost#111: a queued ready handoff is in offer but not fresh. It still gets its card and the arch1 launch check.
+  // Same object in both lists, so includes() keeps a line already in fresh from being set up twice.
   const setup = fresh.slice();
   for (const l of offer) if (readyPacket(l) && !setup.includes(l)) setup.push(l);
   for (const l of setup) ensurePacketCard(l);
@@ -1692,10 +1697,22 @@ function dotsFleet(fleet, now = Date.now()) {   // Assistant node state, merged 
 // cards: the collector waveboard, plus one card per accepted source item. A collector pass replaces only the wave cards.
 let waveCards = []; let bfCards = []; let seedHold = []; let nudges = []; let waveSig = ''; let boardSig = '';
 let WAVE_SEED = { waves: [] };
+let WAVE_SEED_INFO = { source: '', file: '', sha256: '', waves: 0 };
+
+function stampWaveSeed(file, seed, env = process.env) {
+  const waves = Array.isArray(seed && seed.waves) ? seed.waves.length : 0;
+  let sha = '';
+  try {
+    if (file && fs.existsSync(file)) sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16);
+  } catch { /* stamp stays empty */ }
+  const source = env && env.BIFROST_WAVE_SEED ? 'env' : waveSeedSource(file);
+  WAVE_SEED_INFO = { source, file: path.basename(String(file || '')) || '', sha256: sha, waves };
+}
 try {
   const seedPath = resolveWaveSeed(path.dirname(fileURLToPath(import.meta.url)), process.env, (file) => fs.existsSync(file));
   const seed = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
   if (seed && Array.isArray(seed.waves)) WAVE_SEED = seed;
+  stampWaveSeed(seedPath, WAVE_SEED);
 } catch { /* a fleet with no seed file does not schedule waves */ }
 try {
   const held = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'wave-seed.json'), 'utf8'));
@@ -3148,7 +3165,7 @@ header = mergedHeader();
 function full() {   // built lazily: only the first full GET after a change pays for stringify + gzip
   refreshWorking();
   if (fullDirty) {
-    feedBody = Buffer.from(JSON.stringify({ ...maskHeader(header), cursor: cursor(), events: [...evs.values()].map(v => mask(v.e)) }));
+    feedBody = Buffer.from(JSON.stringify({ ...maskHeader(header), cursor: cursor(), events: [...evs.values()].map(v => hideRoom(mask(v.e))) }));
     feedGz = zlib.gzipSync(feedBody, { level: 6 }); feedEtag = `"${cursor()}"`; fullDirty = false;
   }
   return { body: feedBody, gz: feedGz, etag: feedEtag };
@@ -3195,6 +3212,13 @@ function isPrivate(o) {
   const r = o.repo.toLowerCase();
   return privateRepos.has(r) || (!r.includes('/') && privateShort.has(r));
 }
+// Public board and unauthenticated /history must not carry a prompt room. Seat-token /history keeps it.
+function hideRoom(v) {
+  if (!v || typeof v !== 'object' || !Object.prototype.hasOwnProperty.call(v, 'room')) return v;
+  const o = { ...v };
+  delete o.room;
+  return o;
+}
 function mask(v) {
   if (!privateRepos.size || v === null || typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map(mask);
@@ -3202,7 +3226,7 @@ function mask(v) {
   const o = {}; for (const k of Object.keys(v)) o[k] = mask(v[k]); return o;
 }
 function since(c, raw = false) {   // raw: unmasked (ingest-secret inbox routing only)
-  const mk = raw ? x => x : mask;  // null -> client must refetch the full feed
+  const mk = raw ? x => x : e => hideRoom(mask(e));  // null -> client must refetch the full feed
   const m = /^([A-Za-z0-9_-]+)\.(\d+)$/.exec(String(c || ''));
   if (!m || m[1] !== EPOCH) return null;
   const s = Number(m[2]);
@@ -3213,7 +3237,7 @@ function since(c, raw = false) {   // raw: unmasked (ingest-secret inbox routing
 }
 // Stable read for a feed key. The page feed keeps header.fleet. This one does not: no presence, no roster, no board.
 function feedView(sinceParam) {
-  if (sinceParam == null || sinceParam === '') return { cursor: cursor(), events: [...evs.values()].map(v => mask(v.e)) };
+  if (sinceParam == null || sinceParam === '') return { cursor: cursor(), events: [...evs.values()].map(v => hideRoom(mask(v.e))) };
   const d = since(sinceParam);
   if (d === 'same') return 'same';
   if (!d) return { reset: true, cursor: cursor() };
@@ -3381,7 +3405,7 @@ async function startCollector() {
   if (assign) env.GH_ASSIGN_TOKEN = assign;
   if (process.env.GITHUB_HOLD_LABEL) env.GITHUB_HOLD_LABEL = process.env.GITHUB_HOLD_LABEL;
   if (process.env.NO_NUDGE_REPOS != null) env.NO_NUDGE_REPOS = process.env.NO_NUDGE_REPOS;
-  for (const k of ['UPSTREAM_REPO', 'UPSTREAM_PINNED', 'UPSTREAM_REPOS', 'XRAY_REPO', 'XRAY_OURS', 'SEAT_PRESENCE', 'LIVE_NODE_MAP', 'LIVE_BRAND', 'LIVE_BRAND_RE', 'LIVE_SHOW_UNMAPPED', 'LIVE_FLEET_SEATS', 'HUMAN_ALIASES']) if (process.env[k] != null) env[k] = process.env[k];
+  for (const k of ['UPSTREAM_REPO', 'UPSTREAM_PINNED', 'UPSTREAM_REPOS', 'XRAY_REPO', 'XRAY_OURS', 'SEAT_PRESENCE', 'LIVE_NODE_MAP', 'LIVE_BRAND', 'LIVE_BRAND_RE', 'LIVE_SHOW_UNMAPPED', 'LIVE_FLEET_SEATS', 'HUMAN_ALIASES', 'LIVE_FEED_CAP']) if (process.env[k] != null) env[k] = process.env[k];
   Object.assign(env, fleetConfig(process.env));
   const healthArg = env.LIVE_HEALTH_URLS.split(/\s+/).filter(Boolean)[0] || '';
   const args = ['-B', '-u', script, '--out', GH_FEED, '--watch', process.env.COLLECTOR_WATCH_S || '45',
@@ -3659,7 +3683,7 @@ function healthBody() {   // public: counts, times, ages (s), version, sha, and 
     cards_behind: behind, stale_status: staleStatus,
     last_tick: passAt ? new Date(passAt).toISOString() : null, stalled,
     history_ready: historyState.ready, history_redis: historyState.redis, history_cards: historyState.cards,
-    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges };
+    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO };
   if (SEAT_IDS.includes('arch1')) {
     body.arch1_launch = arch1Launch.health();
     body.arch1_inbox = arch1InboxDepth();
@@ -4475,6 +4499,7 @@ const json = (req, res, status, obj, extra) => send(req, res, status, 'applicati
 function loginPage(msg = '') {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>${SITE.name} · live mesh</title>
+<link rel="icon" href="/favicon.png">
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f17;color:#dde3ee;font:15px system-ui,sans-serif}
 form{background:#141b27;padding:28px 30px;border-radius:12px;min-width:260px;box-shadow:0 8px 30px #0006}
 h1{font-size:17px;margin:0 0 18px;font-weight:600;letter-spacing:.02em}input{width:100%;box-sizing:border-box;padding:10px;border-radius:7px;border:1px solid #2c3850;background:#0b0f17;color:#dde3ee;font-size:15px}
@@ -4558,11 +4583,9 @@ async function handle(req, res) {
     return json(req, res, 200, { date, kind, lines: readArchive(date, kind).lines });
   }
   if ((p === '/history' || p === '/history/cards' || p === '/history/transitions' || p === '/history/export') && m === 'GET') {
-    if (!validSession(req)) {
-      let who;
-      try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
-      if (!who) return json(req, res, 401, { error: 'unauthorized' });
-    }
+    let who = null;
+    try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who && !validSession(req)) return json(req, res, 401, { error: 'unauthorized' });
     const q = {
       state: url.searchParams.get('state') || '',
       card: url.searchParams.get('card') || '',
@@ -4587,7 +4610,8 @@ async function handle(req, res) {
     const date = url.searchParams.get('date') || '';
     if (!date) return json(req, res, 200, { days: archiveDays() });
     if (!validArchiveDate(date)) return json(req, res, 400, { error: 'bad date' });
-    return json(req, res, 200, { date, events: await historyEvents(date) });
+    const events = await historyEvents(date);
+    return json(req, res, 200, { date, events: who ? events : events.map(hideRoom) });
   }
   if (p === '/robots.txt' && (m === 'GET' || m === 'HEAD')) return send(req, res, 200, 'text/plain; charset=utf-8', 'User-agent: *\nDisallow: /\n');
 
@@ -4653,9 +4677,8 @@ async function handle(req, res) {
     activityEvent(line);
     observeTurn(seat, d.kind, d.action);
     seq++; header = mergedHeader(); fullDirty = true;
-    const receipt = { ok: true };
-    if (d.kind === 'prompt') receipt.id = line.id;
-    return json(req, res, 202, receipt);
+    // Every stored line gets its id back, so the caller can tell which line was written. A folded cloud finish stores nothing and returns {ok:true} above.
+    return json(req, res, 202, { ok: true, id: line.id });
   }
 
   if (p === '/activity/ingest') {   // box uploader (X-Live-Ingest = ingest secret): a JSONL batch of activity lines for any fleet seat
@@ -4896,6 +4919,7 @@ async function handle(req, res) {
     if (!d || !Array.isArray(d.waves)) return json(req, res, 400, { error: 'waves array required' });
     const now = Date.now();
     WAVE_SEED = d;
+    WAVE_SEED_INFO = { source: 'apply', file: '', sha256: crypto.createHash('sha256').update(JSON.stringify(d)).digest('hex').slice(0, 16), waves: d.waves.length };
     seedHold = postedCards(d, { now, coord: cosSeat() });
     bfWrite('wave-seed.json', JSON.stringify({ updated_ct: new Date(now).toISOString(), cards: seedHold }));
     publishBoard(new Date(now).toISOString());
@@ -4987,7 +5011,7 @@ async function handle(req, res) {
 
   if (m !== 'GET' && m !== 'HEAD') return send(req, res, 405, 'text/plain', 'method not allowed', { Allow: 'GET, HEAD' });
 
-  if (p === '/favicon.ico' && (PUBLIC || validSession(req))) {   // public mode: open like the page (was a 401)
+  if (p === '/favicon.ico' || p === '/favicon.png') {   // open in gated mode too (was a 401 before login). GET and HEAD only: the 405 guard above handles the rest.
     const fi = STATIC.get('/favicon.png');
     return fi ? send(req, res, 200, fi.type, fi.body) : send(req, res, 204, 'image/png', Buffer.alloc(0));
   }
@@ -5023,8 +5047,13 @@ server.requestTimeout = 30000;
 server.headersTimeout = 15000;
 function githubFeedEvents() {
   try {
+    // The feed worker windows the document and then exits. Parsing a full-history
+    // file on this heap keeps every event resident after the backfill is done.
+    const st = fs.statSync(GH_FEED);
+    if (st.size > 8 * 1024 * 1024) return [];
     const f = JSON.parse(fs.readFileSync(GH_FEED, 'utf8'));
-    return f && Array.isArray(f.events) ? f.events : [];
+    const events = f && Array.isArray(f.events) ? f.events : [];
+    return newestEvents(events, feedCap());
   } catch (e) {
     if (e && e.code !== 'ENOENT') console.log('archive: github feed ' + (e.code || 'read'));
     return [];

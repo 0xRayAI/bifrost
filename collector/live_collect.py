@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import card_owner
+from feed_cap import compact_ci_state, compact_stored_events, ensure_store_compact, feed_cap, release_heap
 import live_packet
 import live_site
 import next_parent
@@ -668,6 +669,9 @@ class RepoCollector:
         self.owner, self.name = repo.split("/", 1)
         self.ff, self.log, self.CT = ff, log, ff.CT
         self.path = store_dir / f"{self.short}.json"
+        # A full-history store is tens of thousands of CI rows. Compact it in a
+        # child so this process loads the working set, not the whole document.
+        ensure_store_compact(self.path)
         s = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.ev: dict = s.get("events", {})
         for e in self.ev.values():   # apply the current branding + email redaction to stored labels/messages
@@ -728,6 +732,7 @@ class RepoCollector:
                 bf.pop("assign:r", None)
                 bf.pop("assign:issues", None)
             self.st["assign_gen"] = 4
+        self._retain_events()
         self._sha_who = {}
         self.unreadable = None
         self._denied = None
@@ -740,7 +745,18 @@ class RepoCollector:
             e["credit"] = self.credit_of(e)
 
     # ---------------------------------------------------------------- helpers
+    def _retain_events(self):
+        """The live document is the newest window. The store matches that, plus cards still on the board."""
+        before = len(self.ev)
+        self.ev = compact_stored_events(self.ev, self.st, feed_cap())
+        ci_dropped = compact_ci_state(self.st, self.ev)
+        dropped = before - len(self.ev)
+        if dropped > 0 or ci_dropped > 0:
+            self.log(f"{self.short}: retained {len(self.ev)} stored events, dropped {dropped}")
+            release_heap()
+
     def save(self):
+        self._retain_events()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(f".tmp.{os.getpid()}")
         tmp.write_text(json.dumps({"events": self.ev, "state": self.st}, ensure_ascii=False))

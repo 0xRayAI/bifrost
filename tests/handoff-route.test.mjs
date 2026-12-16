@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ackMergeRecord, commitInboxMove, handoffChain, routeHandoff } from '../handoff.mjs';
 import { seatStatus } from '../presence.mjs';
+import { clockEnv } from './clock-env.mjs';
 
 const APP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = 'abcdef1234567890';
@@ -17,7 +18,7 @@ test('a closed unmerged pull is settled and a merged pull keeps the url', () => 
   const line = { type: 'packet', kind: 'merge', repo: '0xRayAI/bifrost', number: 129, url: 'https://github.com/0xRayAI/bifrost/pull/129' };
   assert.deepEqual(ackMergeRecord(line, '', { closed: true }), { settled: 'closed' });
   assert.deepEqual(ackMergeRecord(line, '', { merged: true }), { review: line.url });
-  assert.equal(ackMergeRecord(line, ''), null);
+  assert.deepEqual(ackMergeRecord(line, ''), {});
 });
 
 test('seat status is online, busy, or offline from the heartbeat', () => {
@@ -53,6 +54,12 @@ test('a duplicate move writes the new seat before it drops the old one', () => {
   assert.deepEqual(order, ['forge', 'arch1']);
   assert.equal(next.forge.some((row) => row.id === 'h1'), true);
   assert.equal(next.arch1.some((row) => row.id === 'h1'), false);
+});
+
+test('a handoff is not routed back to the seat that sent it', () => {
+  const card = { owner: 'arch1', packet: { raci: 'R=arch1 A=forge' } };
+  const state = { arch1: 'online', forge: 'online' };
+  assert.equal(routeHandoff(card, seat => state[seat], 'arch1').seat, 'forge');
 });
 
 test('an offline primary yields to the next seat, and a busy primary stays queued', () => {
@@ -99,6 +106,7 @@ test('critic merge and critic_fail follow the card, and a dedupe hit names that 
   const child = spawn(process.execPath, [path.join(APP, 'server.mjs')], {
     cwd: APP,
     env: {
+      ...clockEnv(),
       PORT: '0', PATH: process.env.PATH, COLLECTOR: 'off', SERVER_ROUTING: 'off', STATION_NUDGE: 'off',
       SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
       INGEST_SECRET: ingestSecret,

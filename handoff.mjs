@@ -320,8 +320,9 @@ export function commitInboxMove(books, stored, write) {
 }
 
 // Skip offline. A busy seat keeps the line and queues. No seat name is filled in here.
-export function routeHandoff(card, statusOf) {
-  const chain = handoffChain(card);
+export function routeHandoff(card, statusOf, sender) {
+  const skip = lower(sender);
+  const chain = handoffChain(card).filter(seat => seat !== skip);
   const status = seat => {
     const got = typeof statusOf === 'function' ? statusOf(seat) : 'online';
     return got === 'busy' || got === 'offline' ? got : 'online';
@@ -359,7 +360,7 @@ export function ackMergeRecord(line, review, { merged = false, closed = false } 
   if (validMergeReview(review, line)) return { review };
   if (merged) return { review: String(line.url || '') };
   if (closed) return { settled: 'closed' };
-  return null;
+  return {};
 }
 
 export function hotfixMergeLine({ repo, number, sha, reviewer, from, t_ct }) {

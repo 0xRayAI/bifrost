@@ -9,6 +9,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 test('the page overlay does not name a team, and portraits are not in the public tree', () => {
   const text = fs.readFileSync(path.join(root, 'public', 'site-config.js'), 'utf8');
   assert.match(text, /window\.FLEET_SPEC/);
+  assert.match(text, /spec\.glyphs/);
   assert.doesNotMatch(text, /\b(blinky|critic|forge|arch1|herald|nibbler|blaze)\b/i);
   const shipped = fs.readdirSync(path.join(root, 'public', 'avatars')).filter(name => name.endsWith('.png'));
   assert.deepEqual(shipped, []);

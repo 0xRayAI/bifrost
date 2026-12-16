@@ -8,12 +8,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { clockEnv } from './clock-env.mjs';
 
 const APP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function start(data, extra = {}) {
   const child = spawn(process.execPath, [path.join(APP, 'server.mjs')], {
     env: {
+      ...clockEnv(),
       PORT: '0',   // #304: the OS picks the port; read it from the listening line
       MESH_PASSWORD: 'pw-' + crypto.randomBytes(4).toString('hex'),
       SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
@@ -121,6 +123,9 @@ test('stale data_age stays informational while collector_age stays small; a full
     generated_at: new Date().toISOString(),
     events: [{ id: 'old-gh', t_ct: old, kind: 'push', label: 'old' }],
   }));
+  // A write stamps the real wall clock. The collector age is that mtime, so pin it to this process's now.
+  const stamp = (file) => { const at = Date.now() / 1000; fs.utimesSync(file, at, at); };
+  stamp(feed);
   const srv = start(data, { COLLECTOR: 'on' });
   try {
     await srv.ready;
@@ -138,6 +143,7 @@ test('stale data_age stays informational while collector_age stays small; a full
     assert.ok(body.data_age > 21600);
     assert.ok(typeof body.collector_age === 'number' && body.collector_age < 30);
     fs.writeFileSync(feed, JSON.stringify({ generated_at: new Date().toISOString(), events: [] }));
+    stamp(feed);
     let cleared;
     for (let i = 0; i < 40; i++) {
       cleared = await (await fetch(srv.base + '/healthz')).json();

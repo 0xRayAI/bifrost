@@ -14,7 +14,8 @@
 // stored and not rung for that seat. Other seats still wake. Packet R still rings the opener.
 // dumpBreaker / restoreBreaker write the comment counts and the pause so a restart can reload them.
 
-import { markDelivered } from './wake-filter.mjs';
+import { isStationWake, markDelivered } from './wake-filter.mjs';
+export { isStationWake };
 export const ROLLING_HOUR_MS = 60 * 60 * 1000;
 const COMMENT = new Set(['pr_comment', 'issue_comment', 'review_comment', 'comment']);
 export const SEAT_COMMENT_LIMIT = 3;
@@ -95,6 +96,15 @@ export function wakeUnreachable(status) {
   return /^http_50[234]$/.test(error);
 }
 
+// A seat marked unreachable is probed again once its last failed wake is this old,
+// so a routine that was paused and then resumed starts getting wakes again.
+export const WAKE_PROBE_MS = 15 * 60 * 1000;
+export function wakeProbeDue(status, now = Date.now(), probeMs = WAKE_PROBE_MS) {
+  if (!status || status.ok) return false;
+  const at = Date.parse(status.at || '');
+  return !Number.isFinite(at) || now - at >= probeMs;
+}
+
 export function createWakeState() {
   return {
     sentSha: new Map(), queuedSha: new Map(), cool: new Map(), sentAt: new Map(), turnOpen: new Map(),
@@ -125,7 +135,7 @@ export function wokenItemKey(seat, line) {
   const who = String(seat || '').trim().toLowerCase();
   if (!who || !line) return '';
   const kind = typeOf(line);
-  if (kind === 'station' || String(line.id || '').startsWith('nudge:station:')) return '';
+  if (isStationWake(line)) return '';
   const repo = String(line.repo || '').trim().toLowerCase();
   const n = Number(line.number);
   const sha = shaOf(line).toLowerCase();
@@ -364,7 +374,7 @@ export function classifyBatch(lines, ctx = {}) {
     }
     if (!seat) { skips.push({ seat: '', line, reason: 'unassigned' }); return; }
     const actor = actorSeat(line, ctx);
-    if (actor && actor === seat && !isPacketR(line)) {
+    if (actor && actor === seat && !isPacketR(line) && !isStationWake(line)) {
       skips.push({ seat, line, reason: 'own_actor' });
       return;
     }

@@ -52,3 +52,16 @@ test('a disabled, missing, or unreachable wake is a reason to escalate', () => {
   assert.equal(wakeUnreachable({ ok: true, error: 'disabled' }), false);
   assert.equal(wakeUnreachable(null), false);
 });
+
+test('a disabled or failed seat is probed again once its last failure is old enough', async () => {
+  const { wakeProbeDue, WAKE_PROBE_MS } = await import('../wake-gate.mjs');
+  const now = Date.parse('2026-12-07T13:45:00Z');
+  const fresh = { ok: false, error: 'http_400_disabled', at: new Date(now - 60 * 1000).toISOString() };
+  const old = { ok: false, error: 'http_400_disabled', at: '2026-11-24T21:30:42.579Z' };
+  assert.equal(wakeProbeDue(fresh, now), false);
+  assert.equal(wakeProbeDue(old, now), true);
+  assert.equal(wakeProbeDue({ ...fresh, at: new Date(now - WAKE_PROBE_MS).toISOString() }, now), true);
+  assert.equal(wakeProbeDue({ ok: true, at: old.at }, now), false);
+  assert.equal(wakeProbeDue(null, now), false);
+  assert.equal(wakeProbeDue({ ok: false, error: 'network' }, now), true);
+});

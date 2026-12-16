@@ -52,10 +52,18 @@ export function readWakeFilter(env = {}, roster = null) {
   if (!parsed && roster && typeof roster.wake_filter === 'object') parsed = roster.wake_filter;
   const reviewer = reviewerShape(env, parsed);
   const ask = askShape(env, parsed);
-  if (raw === 'all' || raw === 'off') return { mode: 'all', seats: {}, ...reviewer, ...ask };
+  const retest = Array.isArray(roster && roster.retest)
+    ? roster.retest.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (raw === 'all' || raw === 'off') return { mode: 'all', seats: {}, retest, ...reviewer, ...ask };
   const seats = parsed && parsed.seats && typeof parsed.seats === 'object' ? parsed.seats : {};
   const mode = parsed && parsed.mode === 'all' ? 'all' : 'actionable';
-  return { mode, seats, ...reviewer, ...ask };
+  return { mode, seats, retest, ...reviewer, ...ask };
+}
+
+function retestSeat(config, seat) {
+  const list = config && Array.isArray(config.retest) ? config.retest : [];
+  return list.some((s) => s === seat);
 }
 
 export function filterMode(config, seat) {
@@ -77,9 +85,11 @@ function ownerPrompt(line) {
   return kind === 'prompt' || kind === 'seat_prompt';
 }
 
-function stationLine(line) {
-  const kind = kindOf(line);
-  return kind === 'station' || String(line && line.id || '').startsWith('nudge:station:');
+// The one station-line check. Station lines are the `nudge:station:<seat>:<date>` reminders, kind station.
+export function isStationWake(line) {
+  if (!line || typeof line !== 'object') return false;
+  if (kindOf(line) === 'station') return true;
+  return String(line.id || '').startsWith('nudge:station:');
 }
 
 function cancelled(line) {
@@ -93,6 +103,8 @@ function currentHead(line, head, ctx) {
   // An empty sha is not a superseded head. That ci_fail wakes.
   if (!sha) return true;
   const cur = String(head || '').trim().toLowerCase();
+  // bifrost#111: an empty card head is deliberate and fails open. A card the board has not stamped with a head yet
+  // (a new pull, or a card born from a packet, which carries no sha) cannot supersede anything (#83, #91 "A missing head stays open").
   if (!cur) return true;
   if (sha === cur || cur.startsWith(sha) || sha.startsWith(cur)) return true;
   return !staleHead(line, { ...(ctx || {}), head: cur });
@@ -174,7 +186,7 @@ function capBook(book) {
 
 // Per seat. Written from noteSent after the webhook succeeds, not at enqueue.
 export function markDelivered(state, seat, line) {
-  if (!state || !line || stationLine(line)) return;
+  if (!state || !line || isStationWake(line)) return;
   const who = String(seat || line.seat || '').toLowerCase();
   if (!who) return;
   const book = slots(state).delivered;
@@ -195,7 +207,7 @@ export function markDelivered(state, seat, line) {
 }
 
 function alreadyDelivered(state, seat, line) {
-  if (!state || !line || stationLine(line) || !state.delivered) return false;
+  if (!state || !line || isStationWake(line) || !state.delivered) return false;
   const who = String(seat || line.seat || '').toLowerCase();
   if (!who) return false;
   const book = state.delivered;
@@ -616,7 +628,7 @@ function stationOpen(state, seat, now) {
 export function commitWake(state, seat, line, now) {
   const book = slots(state);
   const who = String(seat || '').toLowerCase();
-  if (stationLine(line)) book.stationAt.set(who, now);
+  if (isStationWake(line)) book.stationAt.set(who, now);
   if (who === 'critic' && greenReason(line)) rememberGreen(state, line);
 }
 
@@ -671,7 +683,7 @@ export function allowWake(config, seat, line, ctx) {
   if (dropBeforePost(state, who, line, ctx || {})) return { allow: false, reason: 'filter' };
   if (filterMode(config, who) === 'all') return { allow: true };
   const now = ctx.now;
-  if (stationLine(line)) return stationOpen(state, who, now) ? { allow: true } : { allow: false, reason: 'filter' };
+  if (isStationWake(line)) return stationOpen(state, who, now) ? { allow: true } : { allow: false, reason: 'filter' };
   const kind = kindOf(line);
   // A needs_human line to a seat wakes once per card. A line addressed to a human does not wake a bot.
   // The shared fired set is cleared when that line is acked or the card closes, so later work can ring again.
@@ -697,6 +709,7 @@ export function allowWake(config, seat, line, ctx) {
   if (REVIEW.has(kind) && ctx.owner === who) return { allow: true };
   if (REOPEN.has(kind) && ctx.owner === who) return { allow: true };
   if ((ctx.closed || lineClosed(line)) && survivesClose(line) && ctx.owner === who) return { allow: true };
+  if ((kind === 'merged' || kind === 'merge') && retestSeat(config, who)) return { allow: true };
   if (kind === 'ci_fail' && ctx.owner === who && currentHead(line, ctx.head, ctx)) return { allow: true };
   if (who === 'critic' && greenReason(line)) {
     if (ctx.closed || lineClosed(line) || !fullHeadSha(line) || greenSeen(state, line)) return { allow: false, reason: 'filter' };

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- The wake filter docs name the roster `retest` list. A seat on `retest` wakes on every merge line even when it does not own the card. The key is opt-in, the committed roster leaves it empty, and each listed seat costs one wake per fleet merge. Follow-up to #141. #156
+- `POST /activity` returns the stored line `id` for every accepted kind, not only `prompt`. A caller can tell which line was written. A cloud finish that folds into a running line stores nothing and still returns `{ok:true}` with no id. #137
+- A ping whose two ends are the same node is a ring on that node. A ping between two names the board does not draw is now a ring on GitHub. Before, it was drawn as a hop from GitHub to Railway. #139
+- The wave seed counts a settled card that has left the board as closed, and the image ships `house/` so a shipped seed is read first. When every seeded wave is done, the board raises one next-seed plan card for the coordinator to write the next seed. After that replan it expires, and the schedule stays quiet. #145
+- A seat may post its own station reminder through `POST /inbox`. That line wakes the seat it names, because station lines skip the own-actor check. Only the exact reminder shape for that seat is accepted. #143
+- One helper, `isStationWake`, decides whether a line is a station line. The wake filter, the wake gate, and the woken-item key all use it. #143
+- The arch1 launch check reads a board handoff as a real packet. The board posts a ready handoff as `type: packet, kind: ready` (and the same for critic_fail), and the check only accepted `type: ready`, so it returned early on every handoff even after #162 started calling it. Follow-up to #111.
+
+## 1.0.3 — 2026-12-07
+
+- A seat whose last wake failed is tried again 15 minutes later. Before, a paused-then-resumed routine stayed marked unreachable, so every line escalated away and the seat was never woken again (forge from 2026-11-24). `WAKE_PROBE_MS` in wake-gate.mjs. #154
+- Config portraits and the layout canvas are served by default, so custom seat avatars load on the board. #153
+
+## 1.0.2 — 2026-12-04
+
+- The superseded-review fixture stays inside the seven-day inbox window. A save drops a line older than seven days. The review stamps were 2026-11-18, so the sweep that acks an old head also dropped the current-head review. #136
+- The fleet board's resident set is the live window. The collector keeps the newest window plus cards still on the board, and shrinks an oversized store in a short-lived process so the long-running heap never parses it. The feed read keeps that same window. A feed file over 8 MiB is not parsed on the server heap. #148
+- Repo collectors run one at a time. One repo is polled, its events are spilled, and that store is released before the next. The merge uses that list in place. A `deploy_pending` that a later commit already closed keeps that proof, so it does not show up as a new stale gap. #149
+
 ## 1.0.1 — 2026-11-30
 
 - `/healthz` reports `version` from this package and `sha` from `RAILWAY_GIT_COMMIT_SHA`. A value that is not 7 to 64 hex characters is an empty string. xray#1247

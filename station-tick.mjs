@@ -52,7 +52,6 @@ export function stationLines(hour, seats, now) {
     id: `nudge:station:${seat}:${date}`,
     t_ct: t,
     seat,
-    from: seat,
     to: seat,
     type: 'nudge',
     kind: 'station',
