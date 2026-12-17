@@ -320,7 +320,7 @@ function postInbox({ secret, headerSecret, body, lines }) {
 }
 // ---- Live board: the server is the source of truth for seat inboxes, cards and nudges ---------------------------------
 // Seat auth: Builder = its builder-app installation token (ghVerify, unchanged); every other seat = its own key, checked
-// against SEAT_KEYS (Railway variable, JSON seat -> sha256 hex of the key; the keys themselves live only on the box).
+// against SEAT_KEYS (Railway variable, JSON seat -> sha256 hex of the key, or two hashes per seat; the keys themselves live only on the box).
 // Seat ids come from LIVE_SEAT_IDS or collector/fleet-roster.json. builder / builder-cloud stay kit plumbing.
 // coord / operator / reviewer resolve from LIVE_ROLE_*, routing, then the roster role text. An unmatched role is empty.
 const OWNER_NAME = /^[A-Za-z0-9 ._:@#+\/-]{1,40}$/;
@@ -404,6 +404,23 @@ configureWorkTrack({
   humanTo: process.env.WORK_HUMAN_TO, humanLane: process.env.WORK_HUMAN_LANE,
 });
 const SEAT_KEY_HASH = (() => { try { const o = JSON.parse(process.env.SEAT_KEYS || '{}'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } })();
+// A SEAT_KEYS entry is one sha256 hex, or two keys during rotation / fleet cutover:
+//   "<hex>" | ["<primary>", "<secondary>"] | { "primary": "<hex>", "secondary": "<hex>" }
+// Each hash must be 64 lowercase hex. A malformed hash is dropped and never matches. An array with more than 2
+// items is rejected whole. A seat left with no valid hash has no key (fail closed).
+function seatKeyHashes(v) {
+  const ok = x => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x);
+  if (typeof v === 'string') return ok(v) ? [v] : [];
+  if (Array.isArray(v)) return v.length > 2 ? [] : v.filter(ok);
+  if (v && typeof v === 'object') return [v.primary, v.secondary].filter(ok);
+  return [];
+}
+// True when h (sha256 hex of the bearer) equals any configured hash of the seat. Checks every hash, no early exit.
+function seatKeyMatch(h, v, eq = safeEq) {
+  let hit = false;
+  for (const want of seatKeyHashes(v)) { if (eq(h, want)) hit = true; }
+  return hit;
+}
 // Read-only feed key. One sha256 hex in FEED_READ_KEY, never a SEAT_KEYS entry and never a raw secret.
 // Missing or not 64 hex fails closed. A bearer that matches it is not a seat.
 const FEED_READ_KEY = (() => {
@@ -950,7 +967,7 @@ async function seatOf(req) {   // -> seat id | null; throws when GitHub can't ve
   const h = sha256hex(tok);
   // A feed key is not a seat. Matching it returns null before any seat id is considered.
   if (FEED_READ_KEY && safeEq(h, FEED_READ_KEY)) return null;
-  for (const s of SEAT_IDS) { const v = SEAT_KEY_HASH[s]; if (s !== 'builder' && typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) && safeEq(h, v)) return s; }
+  for (const s of SEAT_IDS) { const v = SEAT_KEY_HASH[s]; if (s !== 'builder' && seatKeyMatch(h, v)) return s; }
   return null;
 }
 function feedKeyOk(req) {   // boolean. Never seatOf, never touchSeat.
@@ -4430,8 +4447,7 @@ function activitySeatOfKey(tok) {   // every seat but builder posts with its own
   if (FEED_READ_KEY && safeEq(h, FEED_READ_KEY)) return '';
   for (const id of SEAT_IDS) {
     if (id === 'builder') continue;
-    const want = SEAT_KEY_HASH[id];
-    if (typeof want === 'string' && /^[0-9a-f]{64}$/.test(want) && safeEq(h, want)) return displaySeat(id) || id;
+    if (seatKeyMatch(h, SEAT_KEY_HASH[id])) return displaySeat(id) || id;
   }
   return '';
 }
@@ -4716,7 +4732,7 @@ async function handle(req, res) {
     const bad = (actFails.get(ip) || []).filter(t => now - t < RL_WINDOW_MS);
     if (bad.length >= RL_MAX) { req.resume(); return json(req, res, 429, { error: 'too many bad keys' }, { 'Retry-After': String(RL_WINDOW_MS / 1000) }); }
     const tok = bearerOf(req), want = SEAT_KEY_HASH.assistant;
-    if (!tok || typeof want !== 'string' || !/^[0-9a-f]{64}$/.test(want) || !safeEq(sha256hex(tok), want)) { bad.push(now); actFails.set(ip, bad); req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    if (!tok || !seatKeyMatch(sha256hex(tok), want)) { bad.push(now); actFails.set(ip, bad); req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
     let d; try { d = JSON.parse((await readBody(req, 1024)).toString('utf8')); } catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
     const why = validDot(d, now); if (why) return json(req, res, 422, { error: why });
     emitter.last = now; emitter.recent.push({ tool: d.tool, t: d.t, ok: d.ok, client: d.client, latency_ms: d.latency_ms ?? null, kind: d.kind }); emitter.recent = emitter.recent.slice(-50);
