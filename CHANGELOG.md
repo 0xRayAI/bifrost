@@ -13,7 +13,6 @@
 - A seat may post a station reminder through `POST /inbox`. `from` must be the posting seat, and the seat named in the id is the one woken, which may be another seat. That line wakes the seat it names, because station lines skip the own-actor check. Only the exact reminder shape is accepted. #143 #169
 - One helper, `isStationWake`, decides whether a line is a station line. The wake filter, the wake gate, and the woken-item key all use it. #143
 - The arch1 launch check reads a board handoff as a real packet. The board posts a ready handoff as `type: packet, kind: ready` (and the same for critic_fail), and the check only accepted `type: ready`, so it returned early on every handoff even after #162 started calling it. Follow-up to #111.
-
 - Cards can carry an optional `lane` and `handoff_to`. Lanes are product, growth, knowledge, intake, credible, and budget. A card with no lane uses `product`, or the lane mapped for its owner in `collector/card-lanes.json` (or the file `CARD_LANES_FILE` names). A later card row that leaves those fields out keeps the earlier values. The board has a By lane button next to By agent, and the status columns stay under each lane. #147
 - A handoff is routed to the next seat, not back to the seat that sent it. Acking a merge handoff no longer needs a review link. #159
 - The archive keeps a prompt's room. The public board feed and an unauthenticated `/history` read leave the room out. A `/history` read with a seat token still gets it. #140
