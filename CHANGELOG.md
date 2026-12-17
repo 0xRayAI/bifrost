@@ -2,15 +2,22 @@
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-17
+
 - `SEAT_KEYS` accepts two keys per seat for zero-downtime rotation and fleet cutover: `"<hex>"`, `["<primary>", "<secondary>"]`, or `{"primary": "<hex>", "secondary": "<hex>"}`. A single string works as before. Each hash must be 64 lowercase hex; a malformed hash is dropped, and an array with more than 2 items is rejected. A seat with no valid hash has no key. One helper checks all three seat-key checks (inbox, `POST /activity`, `/emit`). `SEAT_WEBHOOKS` stays single-target.
 - A shed nudge or station line is acked by the sweep. It is not put back on the queue. Open work lines are still unshed (#71).
 - The wake filter docs name the roster `retest` list. A seat on `retest` wakes on every merge line even when it does not own the card. The key is opt-in, the committed roster leaves it empty, and each listed seat costs one wake per fleet merge. Follow-up to #141. #156
 - `POST /activity` returns the stored line `id` for every accepted kind, not only `prompt`. A caller can tell which line was written. A cloud finish that folds into a running line stores nothing and still returns `{ok:true}` with no id. #137
 - A ping whose two ends are the same node is a ring on that node. A ping between two names the board does not draw is now a ring on GitHub. Before, it was drawn as a hop from GitHub to Railway. #139
 - The wave seed counts a settled card that has left the board as closed, and the image ships `house/` so a shipped seed is read first. When every seeded wave is done, the board raises one next-seed plan card for the coordinator to write the next seed. After that replan it expires, and the schedule stays quiet. #145
-- A seat may post its own station reminder through `POST /inbox`. That line wakes the seat it names, because station lines skip the own-actor check. Only the exact reminder shape for that seat is accepted. #143
+- A seat may post a station reminder through `POST /inbox`. `from` must be the posting seat, and the seat named in the id is the one woken, which may be another seat. That line wakes the seat it names, because station lines skip the own-actor check. Only the exact reminder shape is accepted. #143 #169
 - One helper, `isStationWake`, decides whether a line is a station line. The wake filter, the wake gate, and the woken-item key all use it. #143
 - The arch1 launch check reads a board handoff as a real packet. The board posts a ready handoff as `type: packet, kind: ready` (and the same for critic_fail), and the check only accepted `type: ready`, so it returned early on every handoff even after #162 started calling it. Follow-up to #111.
+- Cards can carry an optional `lane` and `handoff_to`. Lanes are product, growth, knowledge, intake, credible, and budget. A card with no lane uses `product`, or the lane mapped for its owner in `collector/card-lanes.json` (or the file `CARD_LANES_FILE` names). A later card row that leaves those fields out keeps the earlier values. The board has a By lane button next to By agent, and the status columns stay under each lane. #147
+- A handoff is routed to the next seat, not back to the seat that sent it. Acking a merge handoff no longer needs a review link. #159
+- The archive keeps a prompt's room. The public board feed and an unauthenticated `/history` read leave the room out. A `/history` read with a seat token still gets it. #140
+- The login page shows the board favicon. `/favicon.ico` and `/favicon.png` load before login when the board is password-gated. #135
+- CI runs `npm test` on pull requests and on pushes to `main`. #164
 
 ## 1.0.3 — 2026-12-07
 
