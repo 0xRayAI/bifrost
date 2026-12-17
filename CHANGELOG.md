@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `SEAT_KEYS` accepts two keys per seat for zero-downtime rotation and fleet cutover: `"<hex>"`, `["<primary>", "<secondary>"]`, or `{"primary": "<hex>", "secondary": "<hex>"}`. A single string works as before. Each hash must be 64 lowercase hex; a malformed hash is dropped, and an array with more than 2 items is rejected. A seat with no valid hash has no key. One helper checks all three seat-key checks (inbox, `POST /activity`, `/emit`). `SEAT_WEBHOOKS` stays single-target.
 - A shed nudge or station line is acked by the sweep. It is not put back on the queue. Open work lines are still unshed (#71).
 - The wake filter docs name the roster `retest` list. A seat on `retest` wakes on every merge line even when it does not own the card. The key is opt-in, the committed roster leaves it empty, and each listed seat costs one wake per fleet merge. Follow-up to #141. #156
 - `POST /activity` returns the stored line `id` for every accepted kind, not only `prompt`. A caller can tell which line was written. A cloud finish that folds into a running line stores nothing and still returns `{ok:true}` with no id. #137
