@@ -1596,7 +1596,38 @@ class RepoCollector:
             if f"{self.repo}!{n}:open" not in self.ev and f"{self.repo}#{n}:open" not in self.ev:
                 return
 
+    def refresh_issue_assignments(self, c):
+        """One read-only walk of open issues stored before standalone raci lines were parsed.
+        Bodies are never stored, so incremental polls cannot recover those assignments."""
+        bf = self.st.setdefault("bf", {})
+        key = "issues:standalone-raci"
+        if bf.get(key):
+            return
+        if not self.st["cur"].get("issues"):
+            bf[key] = True   # the normal poll walks every issue
+            return
+        for item in self.paged(c, f"/repos/{self.repo}/issues",
+                               {"state": "open", "sort": "updated", "direction": "desc"},
+                               "issues-standalone-raci", essential=False):
+            if not isinstance(item, dict) or "pull_request" in item or item.get("number") is None:
+                continue
+            n = item["number"]
+            event = self.ev.get(f"{self.repo}!{n}:open") or self.ev.get(f"{self.repo}#{n}:open")
+            if not isinstance(event, dict):
+                continue
+            body = item.get("body")
+            packet = live_packet.parse(body) or {}
+            if packet.get("raci"):
+                current = event.get("packet") if isinstance(event.get("packet"), dict) else {}
+                event["packet"] = {**current, "raci": packet["raci"]}
+            tagged = mentions(body)
+            if tagged:
+                event["mentions"] = tagged
+        if getattr(self, "_paged_status", None) == "done":
+            bf[key] = True
+
     def poll_issues(self, c):
+        self.refresh_issue_assignments(c)
         cur = self.st["cur"].get("issues")
         # One walk of every issue. The time cursor skips a number that was not updated after it,
         # and that number never becomes a card. put() is idempotent.
