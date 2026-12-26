@@ -268,6 +268,20 @@ export function viewLine(line) {
   return out;
 }
 
+// Set by collector/inbox_pass.py only on the line of the seat that was directly mentioned.
+export function directMention(line, seat) {
+  const who = String(seat || '').trim().toLowerCase();
+  return !!who && String(line && line.seat || '').trim().toLowerCase() === who &&
+    String(line && line.reason || '').trim().toLowerCase() === 'mention @' + who;
+}
+
+function issueAssignment(line) {
+  const seat = seatOf(line);
+  if (!seat) return 0;
+  if (String(line.reason || '') === 'packet R') return 2;
+  return directMention(line, seat) ? 1 : 0;
+}
+
 function authorIndex(rows, idxs) {
   const named = idxs.find(i => /comment on your/i.test(String(rows[i].line.reason || '')));
   if (named != null) return named;
@@ -316,6 +330,28 @@ export function classifyBatch(lines, ctx = {}) {
     const owner = String(ownerOf(sample) || '').trim().toLowerCase();
     const fallback = String(ctx.defaultSeat || 'forge').trim().toLowerCase() || 'forge';
     const target = owner || fallback;
+    let assigned = null;
+    for (const i of idxs) {
+      const rank = issueAssignment(rows[i].line);
+      if (rank && (assigned == null || rank > issueAssignment(rows[assigned].line))) assigned = i;
+    }
+    if (assigned != null) {
+      // The issue names its responsible seat or mentions one. Wake that seat with its own line.
+      const chosen = rows[assigned];
+      const actor = actorSeat(chosen.line, ctx);
+      if (actor && actor === chosen.seat && !isPacketR(chosen.line)) {
+        skips.push({ seat: chosen.seat, line: chosen.line, reason: 'own_actor' });
+      } else {
+        wakes.push({ seat: chosen.seat, line: chosen.line });
+      }
+      consumed.add(assigned);
+      for (const i of idxs) {
+        if (i === assigned) continue;
+        skips.push({ seat: rows[i].seat, line: rows[i].line, reason: 'fanout' });
+        consumed.add(i);
+      }
+      continue;
+    }
     const actor = actorSeat(sample, ctx);
     const hasR = idxs.some(i => isPacketR(rows[i].line));
     const skipOwn = !!(actor && actor === target && !hasR);
@@ -455,6 +491,9 @@ export function commentGuard(wake, state, now, cfg) {
       return { op: 'skip', reason: 'breaker', seat, line };
     }
     if (isHotfix(line) || carriesRealChange(line)) return null;
+    // An explicit mention, or an issue comment assigning R, is a direct handoff. The breaker above still applies.
+    if (directMention(line, seat)) return null;
+    if (typeOf(line) === 'issue_comment' && String(line.reason || '') === 'packet R' && seatOf(line) === seat) return null;
     const sha = shaOf(line);
     if (sha && sha !== state.sentSha.get(shaKeyOf(seat, line)) && sha !== state.commentSha.get(commentRepeatKey(seat, line))) {
       return null;   // a new head: a real change

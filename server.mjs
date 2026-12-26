@@ -21,6 +21,7 @@ import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, r
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource } from './wave-schedule.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
+import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
 import { configureWorkTrack, acceptCursorWebhook, appendWake, applyCloudOwners, boardCloudAgents, canonSeatToken, cloudIdsAlias, cloudTurnId, deriveTrackFromDir, displaySeat, isPacket, loadSeatAgentMap, openCloudTurns, readJsonl, readWakeRows, safePrUrl, seatForAgentId, stampCloudMesh, stampCriticCloud, stampWorkCards, activityKeepsNudge, mentionedCard, toToken } from './worktrack.mjs';
 import { wakeConfig, createWakeState, classifyBatch, gateLine, recordFlush, releaseDue, releaseForTurn, publicStats, fullStats, restoreWakeBook, viewLine, defaultIssueSeat, actorSeat, isStationWake, dumpBreaker, restoreBreaker, loadWoken, dumpWoken, nextLineNudge, releaseWaking, escalateTarget, pickLiveSeat, wakeUnreachable, wakeProbeDue } from './wake-gate.mjs';
@@ -266,6 +267,7 @@ function ingestSrc(n, events, hdr, remove = null) {   // remove === null -> full
     if (packetHeld && !(S.header && S.header.board)) publishBoard();
     enqueueHotfixMerges(events);
   }
+  if (githubCardSyncStarted && syncBoardClosures()) fullDirty = true;
   header = mergedHeader(); fullDirty = true;
 }
 const ingestFull = f => ingestSrc('box', f.events, headerOf(f));
@@ -1860,6 +1862,214 @@ function weeklyBurnFraction() {
   if (!Number.isFinite(n) || n < 0) return 0;
   return n > 1 ? n / 100 : n;
 }
+// ---- GitHub state for every server card, including packet cards and cards reloaded from disk (#1496)
+const githubCardStates = new Map();
+const githubCardOriginals = new Map();
+try {
+  const saved = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'closed-cards.json'), 'utf8'));
+  for (const [k, v] of Array.isArray(saved.states) ? saved.states : []) if (k && v && typeof v.closed === 'boolean') githubCardStates.set(k, v);
+  for (const [k, v] of Array.isArray(saved.originals) ? saved.originals : []) if (k && v && typeof v === 'object') githubCardOriginals.set(k, v);
+} catch { /* no saved reconciliation yet */ }
+let githubCardFeedSeq = -1, githubCardFeed = new Map();
+let githubCardSyncStarted = false, githubCardSyncRunning = false, githubCardSyncTimer = null;
+let githubCardLastFull = 0;
+const githubCardQueue = new Map();
+const githubCardChecked = new Map();
+const githubPendingPackets = new Map();
+
+function saveGithubCardStates() {
+  while (githubCardStates.size > 5000) githubCardStates.delete(githubCardStates.keys().next().value);
+  while (githubCardOriginals.size > 2000) githubCardOriginals.delete(githubCardOriginals.keys().next().value);
+  bfWrite('closed-cards.json', JSON.stringify({ states: [...githubCardStates], originals: [...githubCardOriginals] }));
+}
+function githubCardState(key) {
+  if (githubCardFeedSeq !== seq) {
+    const events = [];
+    for (const v of evs.values()) events.push(v.e);
+    for (const n of SRC_PRIO) for (const e of SRCS[n].evs.values()) events.push(e);
+    githubCardFeed = feedCardStates(events);
+    githubCardFeedSeq = seq;
+  }
+  return resolvedCardState(key, githubCardFeed, githubCardStates);
+}
+function githubCardSyncEnabled() {
+  return githubCardSyncStarted && !!process.env.GITHUB_READ_TOKEN && process.env.COLLECTOR !== 'off';
+}
+function queueGithubCardCheck(ref, throttle = false) {
+  if (!ref || !githubCardSyncEnabled()) return;
+  if (throttle && Date.now() - (githubCardChecked.get(ref.key) || 0) < githubCardInterval()) return;
+  githubCardQueue.set(ref.key, ref);
+  if (githubCardSyncTimer) return;
+  githubCardSyncTimer = setTimeout(() => {
+    githubCardSyncTimer = null;
+    void syncGithubCards();
+  }, 0);
+  githubCardSyncTimer.unref?.();
+}
+function githubCardInterval() {
+  const custom = Number(process.env.BIFROST_CARD_SYNC_MS);
+  if (Number.isFinite(custom) && custom >= 100) return custom;
+  return Math.max(15, Number(process.env.COLLECTOR_WATCH_S) || 45) * 1000;
+}
+function reconcileBoardCards(cards, stamp = new Date().toISOString()) {
+  const result = closeGithubCards(cards, githubCardState);
+  if (!result.closed.length) return cards;
+  let changed = false;
+  for (const { before, after } of result.closed) {
+    const ref = githubCardRef(before);
+    const state = githubCardState(ref.key);
+    const cardKey = String(before.key || ref.key).toLowerCase();
+    if (!githubCardStates.has(ref.key) || !githubCardStates.get(ref.key).closed) {
+      githubCardStates.set(ref.key, { closed: true, t: state.t, observedAt: Date.now(), merged: !!state.merged });
+      changed = true;
+    }
+    if (!githubCardOriginals.has(cardKey)) {
+      githubCardOriginals.set(cardKey, before);
+      changed = true;
+    }
+    queueGithubCardCheck(ref, true);
+  }
+  if (changed) saveGithubCardStates();
+  archiveFinals(result.closed.map(x => x.after), stamp);
+  return result.cards;
+}
+function syncBoardClosures() {
+  const reopened = new Set();
+  for (const original of githubCardOriginals.values()) {
+    const ref = githubCardRef(original);
+    const state = ref && githubCardState(ref.key);
+    if (state && !state.closed) reopened.add(ref.key);
+  }
+  if (reopened.size) restoreReopenedCards(reopened);
+  const next = reconcileBoardCards(bfCards);
+  if (next === bfCards) return false;
+  bfCards = next; cardsAt = Date.now(); boardSig = JSON.stringify(bfCards);
+  bfWrite('cards.json', JSON.stringify({ updated_ct: new Date().toISOString(), cards: bfCards }));
+  seq++; fullDirty = true;
+  return true;
+}
+function restoreReopenedCards(keys) {
+  let changed = false;
+  for (const [cardKey, original] of [...githubCardOriginals]) {
+    const ref = githubCardRef(original);
+    if (!ref || !keys.has(ref.key)) continue;
+    const state = githubCardState(ref.key);
+    if (state && state.closed) continue;
+    githubCardOriginals.delete(cardKey);
+    const same = c => c && String(c.key || '').toLowerCase() === cardKey;
+    const current = bfCards.find(same);
+    if (!current) {
+      bfCards = bfCards.concat([original]);
+      if (!waveCards.some(same)) waveCards = waveCards.concat([original]);
+      changed = true;
+    } else if (current.state === 'closed') {
+      bfCards = bfCards.map(c => same(c) ? original : c);
+      changed = true;
+    }
+    waveCards = waveCards.map(c => same(c) && c.state === 'closed' ? original : c);
+  }
+  for (const key of keys) {
+    const state = githubCardState(key);
+    if (state && state.closed) continue;
+    const line = githubPendingPackets.get(key);
+    if (line) {
+      githubPendingPackets.delete(key);
+      ensurePacketCard(line);
+      changed = true;
+    }
+  }
+  saveGithubCardStates();
+  if (changed) {
+    cardsAt = Date.now(); boardSig = JSON.stringify(bfCards);
+    bfWrite('cards.json', JSON.stringify({ updated_ct: new Date().toISOString(), cards: bfCards }));
+    seq++; fullDirty = true;
+  }
+}
+const readGithubCards = createGithubCardReader({
+  api: GITHUB_API,
+  token: () => process.env.GITHUB_READ_TOKEN || '',
+});
+async function syncGithubCards(periodic = false) {
+  syncBoardClosures();
+  if (!githubCardSyncEnabled()) return;
+  if (periodic) {
+    const full = Date.now() - githubCardLastFull >= 5 * 60000 || Number(process.env.BIFROST_CARD_SYNC_MS) >= 100;
+    const tracked = new Set((collector.repos || []).map(r => String(r).toLowerCase()));
+    for (const card of bfCards) {
+      const ref = githubCardRef(card);
+      if (!ref || !isActiveCard(card)) continue;
+      if (full || isPacketBorn(card) || card.wave || !tracked.has(ref.repo)) githubCardQueue.set(ref.key, ref);
+    }
+    for (const key of githubPendingPackets.keys()) {
+      const at = key.lastIndexOf('#');
+      const ref = githubCardRef({ key, born: 'packet', kind: 'packet', repo: key.slice(0, at), number: Number(key.slice(at + 1)) });
+      if (ref) githubCardQueue.set(key, ref);
+    }
+    if (full) {
+      // Recheck recently closed cards, so a reopen is seen even after its event leaves the feed.
+      for (const original of githubCardOriginals.values()) {
+        const ref = githubCardRef(original);
+        const state = ref && githubCardStates.get(ref.key);
+        if (ref && state && !state.merged && Date.now() - (Number(state.t) || 0) <= 7 * 86400000) githubCardQueue.set(ref.key, ref);
+      }
+      githubCardLastFull = Date.now();
+    }
+  }
+  if (githubCardSyncRunning || !githubCardQueue.size) return;
+  githubCardSyncRunning = true;
+  const refs = [...githubCardQueue.values()];
+  githubCardQueue.clear();
+  try {
+    for (const ref of refs) githubCardChecked.set(ref.key, Date.now());
+    while (githubCardChecked.size > 5000) githubCardChecked.delete(githubCardChecked.keys().next().value);
+    const found = await readGithubCards(refs);
+    let changed = false;
+    const reopened = new Set();
+    for (const [key, state] of found) {
+      const prev = githubCardStates.get(key);
+      const feed = githubCardState(key);
+      if (state.closed) {
+        if (!prev || !prev.closed || prev.t !== state.t || !!prev.merged !== !!state.merged) {
+          githubCardStates.set(key, state); changed = true;
+        }
+      } else if ((prev && prev.closed) || (feed && feed.closed)) {
+        githubCardStates.set(key, state); changed = true;
+        reopened.add(key);
+      } else if (githubPendingPackets.has(key)) {
+        reopened.add(key);
+      }
+    }
+    if (changed) saveGithubCardStates();
+    if (reopened.size) restoreReopenedCards(reopened);
+    for (const key of [...githubPendingPackets.keys()]) {
+      const state = found.get(key);
+      if (state && state.closed) githubPendingPackets.delete(key);
+    }
+    const boardChanged = syncBoardClosures();
+    if (boardChanged || reopened.size) {
+      header = mergedHeader(); fullDirty = true;
+    }
+  } catch (e) {
+    console.log('cards: GitHub reconciliation failed ' + ((e && e.code) || (e && e.name) || 'error'));
+  } finally {
+    githubCardSyncRunning = false;
+    if (githubCardQueue.size && !githubCardSyncTimer) {
+      githubCardSyncTimer = setTimeout(() => {
+        githubCardSyncTimer = null;
+        void syncGithubCards();
+      }, 0);
+      githubCardSyncTimer.unref?.();
+    }
+  }
+}
+function startGithubCardSync() {
+  githubCardSyncStarted = true;
+  syncBoardClosures();
+  if (!githubCardSyncEnabled()) return;
+  void syncGithubCards(true);
+  setInterval(() => { void syncGithubCards(true); }, githubCardInterval()).unref();
+}
+
 function cardIsClosed(card) {
   if (!card || card.pinned) return false;
   if (card.state === 'closed' || card.stage === 'done') return true;
@@ -1890,6 +2100,16 @@ function ensurePacketCard(line) {
   if (!key || key === 'packet:') return;
   if (bfCards.some(c => c && String(c.key || '').toLowerCase() === key.toLowerCase())) return;
   const number = Number(line.number);
+  const ref = githubCardRef({ key, born: 'packet', kind: 'packet', repo: line.repo, number });
+  const known = ref ? githubCardState(ref.key) : null;
+  if (known && known.closed) {
+    // A closed item never becomes a new live card. Recheck in case GitHub reopened it.
+    if (githubCardSyncEnabled()) {
+      githubPendingPackets.set(ref.key, line);
+      queueGithubCardCheck(ref, true);
+    }
+    return;
+  }
   const owner = typeof line.to === 'string' && line.to ? line.to : line.seat;
   const face = packetCardFace(line);
   bfCards = bfCards.concat([{
@@ -1901,6 +2121,7 @@ function ensurePacketCard(line) {
     beats: [], last_beat_t: Date.now(), stall: false,
   }]);
   publishBoard();
+  queueGithubCardCheck(ref);
 }
 function githubEvents() {
   try { return [...SRCS.github.evs.values()]; } catch { return []; }
@@ -1956,7 +2177,7 @@ function publishBoard(updatedCt, settled) {
   const merged = mergeCards(waveCards, sourceCardsFrom(itemsFromWork(), { seats: SEAT_IDS }));
   const scheduled = waveBoard(merged);
   const events = githubEvents();
-  scheduled.cards = restoreHandoffFace(attachPacketCards(scheduled.cards, events), events).map(applyBrief);
+  scheduled.cards = reconcileBoardCards(restoreHandoffFace(attachPacketCards(scheduled.cards, events), events).map(applyBrief), stamp);
   const sig = JSON.stringify(scheduled.cards);
   if (sig === boardSig) return;
   boardSig = sig;
@@ -2874,6 +3095,8 @@ function governorRun(now = Date.now()) {
   if (flushHeld()) { seq++; fullDirty = true; }
   if (evalNudges(now)) { seq++; fullDirty = true; }
   const scheduled = waveBoard(bfCards, now);
+  const reconciled = reconcileBoardCards(scheduled.cards);
+  if (reconciled !== scheduled.cards) { scheduled.cards = reconciled; scheduled.changed = true; }
   if (scheduled.changed) {
     bfCards = scheduled.cards; cardsAt = now; boardSig = JSON.stringify(bfCards);
     bfWrite('cards.json', JSON.stringify({ updated_ct: new Date(now).toISOString(), cards: bfCards }));
@@ -3806,7 +4029,7 @@ function routePy(script, args) {
     TZ: process.env.TZ || 'America/Chicago', MESH_RUN: ROUTE_DIR, FEED: GH_FEED, LIVE_INBOX: path.join(ROUTE_DIR, 'spool'),
     INBOX_STATE: path.join(ROUTE_DIR, 'inbox-state.json'), INBOX_CACHE: path.join(ROUTE_DIR, 'inbox-events.json'),
     LIVE_ACTIVITY: path.join(STATE_DIR, 'activity.jsonl'), LIVE_BOARD: 'off', PYTHONDONTWRITEBYTECODE: '1' };
-  for (const k of ['SEAT_BOTS', 'SEAT_WATCHERS']) if (process.env[k]) env[k] = process.env[k];   // routing config only, no secrets
+  for (const k of ['SEAT_BOTS', 'SEAT_WATCHERS', 'LIVE_NODE_MAP']) if (process.env[k]) env[k] = process.env[k];   // routing config only, no secrets
   return new Promise(resolve => {
     let out = '', err = '';
     const c = spawn('python3', ['-B', script, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -5203,6 +5426,7 @@ async function openMesh() {
     setInterval(watchFeed, watchEvery).unref();
     startCollector().catch(e => console.log("collector: start failed " + String(e.message).slice(0, 80)));
   }
+  startGithubCardSync();
   });
 }
 openMesh();

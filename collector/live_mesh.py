@@ -314,7 +314,17 @@ def build(args, gh):
     fleet_state = fleet.fleet_state(uniq)
     wave = board_wave(uniq, MODE != "github", live_fleet.activity_prompts(fleet.path))   # host mode: model only, never local board files; cards / packets / beats from the same (fleet-only) events; host mode too
     if wave is not None and MODE != "box" and token:
-        repos = sorted({str(e.get("repo")).lower() for e in uniq if e.get("repo")})
+        # Server-held packet cards may be the only reference to their repository.
+        repo_set = {str(e.get("repo")).lower() for e in uniq if e.get("repo")}
+        for card in wave.get("cards") or []:
+            if not isinstance(card, dict) or card.get("pinned") or card.get("state") == "closed":
+                continue
+            key = str(card.get("key") or "")
+            if "#" in key and (card.get("kind") in ("issue", "pr") or card.get("born") == "packet"):
+                repo, _, num = key.rpartition("#")
+                if "/" in repo and num.isdigit():
+                    repo_set.add(repo.lower())
+        repos = sorted(repo_set)
         try:
             n = live_board.reconcile(wave, uc.open_numbers(c, repos))
             if n:

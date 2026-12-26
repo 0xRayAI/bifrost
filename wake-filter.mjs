@@ -718,6 +718,8 @@ export function allowWake(config, seat, line, ctx) {
   }
   if (String(line && line.reason || '') === 'CI green for R' && ctx.owner === who) return { allow: true };
   if (assignedR(line, who)) return { allow: true };
+  if ((kind === 'issue_open' || kind === 'issue_comment') && String(line.reason || '') === 'packet R' &&
+      String(line.seat || who).trim().toLowerCase() === who) return { allow: true };
   if (reviewerHeadWake(config, who, line, ctx)) return { allow: true };
   return { allow: false, reason: 'filter' };
 }

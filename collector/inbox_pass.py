@@ -19,6 +19,7 @@ import json, os, re, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import card_owner
 import ci_inbox
 
 HERE = Path(__file__).resolve().parent
@@ -217,7 +218,7 @@ def packet_r_seat(event, roles):
     found = _RACI_R.search(str(pk.get("raci") or ""))
     if not found:
         return None
-    return _named_seat(found.group(1), roles)
+    return _named_seat(found.group(1), roles) or card_owner.responsible_seat(pk, roles) or None
 
 
 def _direct_all(event, roles):
@@ -323,6 +324,41 @@ def _direct_all(event, roles):
         line = inbox._line(event, responsible, "packet R")
         if line:
             out.append(line)
+    # Mapped bot logins (@forge0x1, @critic0x1, LIVE_NODE_MAP) and roster mentions are direct asks.
+    # Mark that seat's line so the server wake filter and the seat-comment guard can tell a direct ask
+    # from an ordinary comment. Only the canonical seat name is carried, never the body.
+    direct_kinds = kind in ("issue_open", "pr_open", "pr_update", "comment_edit") or kind in COMMENT_KINDS
+    if direct_kinds and tagged:
+        for seat in card_owner.mentioned_seats(event):
+            if seat == "arch1":
+                # Arch1 is outside the fleet: its configured explicit route stays as it was.
+                # Only an additional LIVE_NODE_MAP alias needs a new line.
+                custom = card_owner._env_object("LIVE_NODE_MAP")
+                aliases = {card_owner._handle(h) for h, v in custom.items() if str(v).strip().lower() == "arch1"}
+                aliases.discard("arch10x")
+                aliases.discard("arch1")
+                if not any(card_owner._handle(m) in aliases for m in tagged):
+                    continue
+                if any(l.get("seat") == "arch1" for l in out):
+                    continue
+            reason = f"mention @{seat}"
+            existing = [l for l in out if l.get("seat") == seat and l.get("id") == str(event.get("id") or "")]
+            if existing:
+                for l in existing:
+                    if kind == "issue_open" and responsible == seat:
+                        l["reason"] = "packet R"
+                    elif kind == "pr_open" and l.get("reason") != reason:
+                        continue   # a new PR keeps its review-ask line
+                    else:
+                        l["reason"] = reason
+                continue
+            line = inbox._line(event, seat, "packet R" if kind == "issue_open" and responsible == seat else reason)
+            if line:
+                out.append(line)
+    if kind in ("issue_open", "issue_comment") and responsible:
+        for l in out:
+            if l.get("seat") == responsible and l.get("id") == str(event.get("id") or ""):
+                l["reason"] = "packet R"
     ours = our_seats()
     if ours:   # a line to a seat outside ours (unknown, sample, unkeyed) is read by nobody: drop it, fall back below
         out = [l for l in out if l.get("seat") in ours]

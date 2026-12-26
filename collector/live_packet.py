@@ -214,7 +214,7 @@ def carries(body):
     text = str(body or "")
     if not text.strip():
         return False
-    if parse(text):
+    if _parse_packet(text):
         return True
     if re.search(r"(?i)\bPACKET\.md\b", text):
         return True
@@ -225,8 +225,8 @@ def carries(body):
     return False
 
 
-def parse(body):
-    """-> {field: text} for the fields present (cleaned), or {} when the body has no packet."""
+def _parse_packet(body):
+    """Fields inside a Packet section or a Packet: line."""
     if not body:
         return {}
     text = str(body).replace("\r\n", "\n")
@@ -272,3 +272,41 @@ def parse(body):
                 if pm and _key(pm.group(1)) and pm.group(2).strip():
                     out.setdefault(_key(pm.group(1)), clean(pm.group(2)))
     return {k: v for k, v in out.items() if v}
+
+
+_STANDALONE_RACI = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*|__|`)?raci(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+?)[ \t]*$",
+    re.I,
+)
+
+
+def standalone_raci(body):
+    """A raci: line outside a Packet section. Quoted lines and fenced examples are not assignments."""
+    fence = ""
+    for line in str(body or "").replace("\r\n", "\n").splitlines():
+        stripped = line.strip()
+        marker = re.match(r"^(```|~~~)", stripped)
+        if marker:
+            if not fence:
+                fence = marker.group(1)
+            elif marker.group(1) == fence:
+                fence = ""
+            continue
+        if fence:
+            continue
+        match = _STANDALONE_RACI.match(line)
+        if match:
+            value = clean(match.group(1))
+            if raci_roles(value):
+                return value
+    return ""
+
+
+def parse(body):
+    """-> {field: text} for the fields present (cleaned), or {} when the body has no packet or raci line."""
+    out = _parse_packet(body)
+    if body and not out.get("raci"):
+        value = standalone_raci(body)
+        if value:
+            out["raci"] = value
+    return out
