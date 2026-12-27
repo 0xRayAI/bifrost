@@ -1274,7 +1274,8 @@ def model(extra_events=None, now=None, prompts=None, held=None):
         if rs:
             if rs.get("reply"):
                 c["r_reply"] = dict(rs["reply"])
-                c["stall"] = False
+                # #196: the reply resets the stall clock; it does not turn stall off for good.
+                c["stall"] = bool(stall) and now - int(rs["reply"].get("t") or 0) / 1000 > STALL_S
             if rs.get("handoff_t"):
                 c["comment_handoff_t"] = rs["handoff_t"]
             if rs.get("ask_t") and not rs.get("reply"):

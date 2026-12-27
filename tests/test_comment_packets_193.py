@@ -100,8 +100,8 @@ class CommentPackets193(unittest.TestCase):
         live_flow.Flow.from_facts({}, uc.node).apply(events)
         return uc.fleet_only(events)
 
-    def cards(self):
-        return {c["number"]: c for c in live_board.model(self.events(), now=self.now)["cards"] if c.get("number")}
+    def cards(self, now=None):
+        return {c["number"]: c for c in live_board.model(self.events(), now=now or self.now)["cards"] if c.get("number")}
 
     def test_1556_lookout_packet_comment_hands_card_to_nibbler(self):
         self.load()
@@ -118,9 +118,18 @@ class CommentPackets193(unittest.TestCase):
         c = self.cards()[1557]
         self.assertEqual(c["packet"]["raci"], "R=voice A=Blaze C=herald I=blinky")
         self.assertEqual((c.get("r_reply") or {}).get("seat"), "voice")
-        self.assertFalse(c["stall"])
+        # bifrost#196: the reply holds stall off only for the stall window after it.
+        fresh = self.cards(now=int(c["r_reply"]["t"]) // 1000 + 60)[1557]
+        self.assertFalse(fresh["stall"])
         for e in self.col.ev.values():
             self.assertNotIn("body", e)
+
+    def test_196_reply_resets_stall_clock_instead_of_disabling_it(self):
+        self.load()
+        c = self.cards()[1557]
+        reply_t = int(c["r_reply"]["t"]) // 1000
+        self.assertGreater(self.now - reply_t, live_board.STALL_S, "fixture reply is older than the stall window")
+        self.assertTrue(c["stall"], "an R reply older than the stall window stalls again (#196)")
 
     def test_only_real_packet_blocks_from_fleet_or_owner_change_the_card(self):
         self.load(replies=False)

@@ -1052,7 +1052,9 @@ function applyActivityBeats(cards, { activity = [], seats, now, board, repos, ro
     }
     const prev = Number(card.last_beat_t) || 0;
     const last = Math.max(prev, activityAt);
-    const stall = !(card.kind === 'issue' && card.r_reply) && Number.isFinite(now) ? now - last >= ACTIVITY_STALL_MS : false;
+    // #196: an R reply resets the stall clock; it does not turn stall off for good.
+    const replyAt = card.kind === 'issue' && card.r_reply && typeof card.r_reply === 'object' ? Number(card.r_reply.t) || 0 : 0;
+    const stall = Number.isFinite(now) ? now - Math.max(last, replyAt) >= ACTIVITY_STALL_MS : false;
     const same = !changed && card.activity_at === activityAt && card.activity_seat === activitySeat
       && card.last_beat_t === last && card.stall === stall;
     if (same) return card;

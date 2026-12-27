@@ -127,7 +127,7 @@ async function withBoard(cards, inbox, acks, fn, env = {}) {
       fs.writeFileSync(path.join(data, 'live', 'inbox', seat + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
     fs.writeFileSync(path.join(data, 'live', 'acks.json'), JSON.stringify(acks));
-    srv = start(data, { sink: sink.url, env: { FLEET_MODE: 'full', BIFROST_MISSED_RETRY_S: '1', NUDGE_L1_S: '1', NUDGE_LINE_S: '1', ...env } });
+    srv = start(data, { sink: sink.url, env: { FLEET_MODE: 'full', BIFROST_MISSED_RETRY_S: '1', NUDGE_L1_S: '1', NUDGE_LINE_S: '1', BIFROST_REPLY_TTL_S: '86400', ...env } });
     await srv.ready;
     await fn({ data, srv, sink });
   } finally {
@@ -200,4 +200,14 @@ test('answered issue gets no first missed-assignment line; a newer ask resumes m
       await sleep(1200);
       assert.equal(missed(data, 'voice', 1557).length, 0, 'answered issue gets no missed-assignment line');
     });
+});
+
+test('bifrost#196: an R reply older than the reply TTL no longer suppresses stall nudges', async () => {
+  const answered = collected().find(c => c.number === 1557);
+  assert.ok(answered.r_reply);
+  const ago = 3.5 * 3600000;
+  const l1 = line('voice', 1557, 'nudge:missed:0xrayai/xray#1557:voice', ago);
+  await withBoard([answered], { voice: [l1] }, { voice: [l1.id] }, async ({ data, srv }) => {
+    await until(() => nudgesOf(data).some(n => n.card === '0xrayai/xray#1557' && !n.closed_at), 'expired reply did not resume stall nudges\n' + srv.logs());
+  }, { BIFROST_REPLY_TTL_S: '60' });
 });

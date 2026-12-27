@@ -2596,11 +2596,15 @@ function newerInboxAsk(c, seat, since) {
   }
   return latest;
 }
-function issueReply(c) {
+// #196: a reply holds nudges and down-seat reroutes for REPLY_TTL_MS, then the card can stall or reroute again.
+const REPLY_TTL_S = Number(process.env.BIFROST_REPLY_TTL_S);
+const REPLY_TTL_MS = (process.env.BIFROST_REPLY_TTL_S != null && process.env.BIFROST_REPLY_TTL_S !== '' && Number.isFinite(REPLY_TTL_S) ? Math.max(0, REPLY_TTL_S) : 3600) * 1000;
+function issueReply(c, now = Date.now()) {
   if (!c || c.kind !== 'issue' || !c.r_reply || typeof c.r_reply !== 'object') return null;
   const seat = assignedSeatOf(c);
   const t = Number(c.r_reply.t) || 0;
   if (!seat || !t || canonSeat(c.r_reply.seat) !== seat) return null;
+  if (Number.isFinite(now) && now - t >= REPLY_TTL_MS) return null;
   if (newerInboxAsk(c, seat, t)) return null;
   return { seat, t };
 }
@@ -2648,7 +2652,7 @@ function retryMissedAssignment(c, seat, key, now) {
   if (!lineSettledBySeat(seat, last)) return false;
   const lastAt = Date.parse(last.t_ct || '') || 0;
   if (now - lastAt < MISSED_RETRY_MS) return false;
-  if (issueReply(c)) return false;
+  if (issueReply(c, now)) return false;
   const renewed = renewedIssueAsk(c, seat);
   // The newer ask itself is not progress on that ask; only activity after it is.
   if (cardProgressSince(c, renewed > lastAt ? renewed + 1 : lastAt)) return false;
@@ -2870,7 +2874,7 @@ function routeDownCards(now) {
   let changed = false;
   for (const card of bfCards) {
     if (!card || card.pinned || card.waiting || card.state !== 'live') continue;
-    if (issueReply(card)) continue;
+    if (issueReply(card, now)) continue;
     const from = owningSeat(card) || seatIdOf(card.owner);
     if (!from || !seatDown(from, now)) continue;
     const next = liveSeat(from, now);
@@ -2905,7 +2909,7 @@ function evalNudges(now = Date.now()) {
     const c = (n.card && byKey.get(n.card)) || cardOfLine(n);
     if (!c || c.kind !== 'issue') continue;
     const previous = handedOffFrom(c, n.seat) && (Number(n.t) || 0) <= Number(c.comment_handoff_t);
-    if (issueReply(c) || previous) {
+    if (issueReply(c, now) || previous) {
       n.closed_at = new Date(now).toISOString();
       changed = true;
     }
@@ -2936,7 +2940,7 @@ function evalNudges(now = Date.now()) {
       }
       continue;
     }
-    if (issueReply(c)) { c.stall = false; continue; }
+    if (issueReply(c, now)) { c.stall = false; continue; }
     if (c.pinned || c.state !== 'live' || c.waiting || !c.last_beat_t || now - c.last_beat_t < NUDGE_L1_MS) continue;
     const id = lvl => `nudge:${c.key}:L${lvl}:${c.last_beat_t}`, has = lvl => nudges.find(n => n.id === id(lvl));
     const mk = (lvl, seat, via, nid = id(lvl)) => {
