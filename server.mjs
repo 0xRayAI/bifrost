@@ -1019,6 +1019,55 @@ function currentBoardWave() {
   const cur = nextWave(WAVE_SEED, bfCards, { prior: bfCards, closed: waveSeedCardSettled });
   return cur && cur.wave ? String(cur.wave) : null;
 }
+// Pulsar bridge: the board wave moving past the held wave (awaitingConfer) and a holder rotation are board events.
+// Each edge writes ONE inbox line with a deterministic id and offers it to the existing SEAT_WEBHOOKS wake path
+// (noteWake -> offerLines). Stall recovery stays with evalNudges line nudges on that open line. Idempotent by line id:
+// a line already stored (open or acked) is never written or woken again. When the edge is over (confer recorded, or the
+// hold moved on) the stale pulsar line is acked, so it leaves the open set and stops being nudged.
+const isPulsarLine = (l, kind) => !!l && String(l.id || '').startsWith('pulsar:' + kind + ':');
+function pulsarReviewSeat() {
+  const seat = reviewSeat() || 'critic';
+  return SEAT_IDS.includes(seat) && seatInbox[seat] ? seat : '';
+}
+function ackPulsarLines(seat, kind, keepId = '') {
+  if (!seat || !seatInbox[seat]) return;
+  const acked = ackedSet(seat);
+  for (const l of seatInbox[seat].slice()) {
+    if (isPulsarLine(l, kind) && l.id !== keepId && !acked.has(l.id)) ackLines(seat, l.id);
+  }
+}
+function postPulsarLine(seat, id, kind, title, reason) {
+  if (!seat || !seatInbox[seat] || findInboxLine(id)) return false;
+  const line = {
+    id, t_ct: ctStamp(Date.now()), seat, to: seat, type: 'pulsar', kind,
+    repo: '', number: 0, title: title.slice(0, 120), url: '', reason: reason.slice(0, 300), ask: true,
+  };
+  seatInbox[seat].push(line);
+  saveSeatInbox(seat);
+  noteWake(seat, line);
+  return true;
+}
+function syncPulsarBridge(now = Date.now()) {
+  const wave = currentBoardWave();
+  const view = viewPulsar(pulsarState, { now, currentWave: wave });
+  const review = pulsarReviewSeat();
+  const holder = view.holder;
+  if (view.awaitingConfer && holder) {
+    const id = 'pulsar:confer:' + holder.wave + ':' + holder.seat;
+    ackPulsarLines(review, 'confer', id);
+    postPulsarLine(review, id, 'confer', 'pulsar confer ' + holder.wave + ' (' + holder.seat + ')',
+      'wave ' + holder.wave + ' held by ' + holder.seat + ' ended: run grok-bot pulsar confer --verdict yes|no (board wave ' + (wave || 'none') + ')');
+  } else {
+    ackPulsarLines(review, 'confer');
+  }
+  const leadId = holder && !view.awaitingConfer ? 'pulsar:lead:' + holder.wave + ':' + holder.seat : '';
+  for (const seat of SEAT_IDS) ackPulsarLines(seat, 'lead', leadId);
+  if (leadId && SEAT_IDS.includes(holder.seat)) {
+    postPulsarLine(holder.seat, leadId, 'lead', 'pulsar lead ' + holder.wave,
+      'you hold the pulsar for wave ' + holder.wave + ': lead the wave and post progress on the board');
+  }
+}
+
 function ingestOwner(req) {
   const hs = req.headers['x-live-ingest'];
   return typeof hs === 'string' && !!hs && !!INGEST_SECRET && safeEq(hs, INGEST_SECRET);
@@ -2568,6 +2617,7 @@ function evalNudges(now = Date.now()) {
       }
     }
   }
+  try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
   if (nudgeLines(now)) changed = true;
   if (nudgeSeats(now)) changed = true;
   if (evalHandoffs(now)) changed = true;
@@ -4851,6 +4901,7 @@ async function handle(req, res) {
 
   if (p === '/pulsar' && (m === 'GET' || m === 'HEAD')) {
     settleLockouts(pulsarState, Date.now());
+    try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     return json(req, res, 200, viewPulsar(pulsarState, { now: Date.now(), currentWave: currentBoardWave() }));
   }
   if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
@@ -4895,6 +4946,7 @@ async function handle(req, res) {
     if (!result.ok) return json(req, res, result.status, { error: result.error });
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
+    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
   }
 
