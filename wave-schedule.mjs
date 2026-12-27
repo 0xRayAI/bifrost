@@ -895,8 +895,11 @@ export function backlogSkipReason(card, opts = {}) {
 // #189: an issue marked deferred backlog ("Priority: backlog, after v5") is not actionable wave work.
 // The collector does not store issue bodies, so the server also records the mark from its GitHub card read
 // (opts.deferred: a Set/array of repo#n keys). Card fields are checked too, for cards that carry the text.
-const DEFERRED_LABEL = /^(backlog|deferred|after[- ]v\d+|icebox)$/i;
-const DEFERRED_TEXT = /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|__)?priority(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?:backlog|deferred)\b|\bafter\s+v\d+\b|\bdeferred\s+(?:backlog|until|to)\b/i;
+// #191 review: only a line-anchored Priority field marks deferred work ("Priority: backlog, after v5").
+// Prose that mentions "after v5" or "deferred backlog" (bifrost#189's own bug report) is live work.
+// One copy: card-reconcile.mjs imports DEFERRED_LABEL and deferredText from here.
+export const DEFERRED_LABEL = /^(backlog|deferred|after[- ]v\d+|icebox)$/i;
+export const DEFERRED_TEXT = /^[ \t]*(?:[-*][ \t]*)?(?:\*\*|__)?priority(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(?:backlog|deferred|after[ -]v\d+)\b/im;
 
 function keyListed(set, key) {
   if (!set || !key) return false;

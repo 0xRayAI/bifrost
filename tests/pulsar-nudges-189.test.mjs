@@ -110,6 +110,19 @@ test('deferred backlog cards are skipped and a wave parked on them takes the act
   assert.deepEqual(fresh.wave.cards, ['acme/app#186', 'acme/app#188']);
 });
 
+// #191 review: prose that mentions "after v5" or "deferred backlog" is live work; only a line-anchored Priority field defers.
+const BODY_189 = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'issue-189-body.md'), 'utf8');
+test('deferred mark is a line-anchored Priority field: bifrost#189 body text is not deferred, #185 is', () => {
+  assert.equal(githubDeferred({ body: BODY_189 }), false);
+  assert.equal(backlogSkipReason(card(189, { body: BODY_189 })), '');
+  assert.equal(githubDeferred({ body: 'Found in review.\n\nPriority: backlog, after v5. @forge0x1' }), true);
+  assert.equal(githubDeferred({ body: '- **Priority:** deferred until v6' }), true);
+  assert.equal(githubDeferred({ body: 'Ship this after v5 lands; it was deferred to the next cut.' }), false);
+  assert.equal(githubDeferred({ body: 'note: Priority: backlog in prose' }), false);
+  assert.equal(waveMod.deferredText('Priority: high\nmentions after v5 here'), false);
+  assert.equal(reconcileMod.DEFERRED_LABEL, undefined, 'card-reconcile keeps no second copy of the rule');
+});
+
 // ---- local board ----
 
 async function sinkServer() {

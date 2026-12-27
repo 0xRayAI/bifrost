@@ -1,17 +1,16 @@
+import { DEFERRED_LABEL, deferredText } from './wave-schedule.mjs';
 // Reconcile the server-owned board with GitHub. Packet cards can outlive the feed window
 // or belong to a repository the collector does not poll.
 const CLOSE = new Set(['merged', 'pr_close', 'issue_close', 'pr_closed', 'issue_closed', 'closed']);
 const REOPEN = new Set(['reopen', 'pr_reopen', 'issue_reopen', 'reopened']);
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY = 86400000;
-// #189: deferred-backlog mark in an issue body ("Priority: backlog, after v5"). Same rule as wave-schedule deferredText.
-const DEFERRED_LABEL = /^(backlog|deferred|after[- ]v\d+|icebox)$/i;
-const DEFERRED_TEXT = /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|__)?priority(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?:backlog|deferred)\b|\bafter\s+v\d+\b|\bdeferred\s+(?:backlog|until|to)\b/i;
+// #189/#191: deferred-backlog mark (line-anchored "Priority: backlog, after v5" or a backlog label). One rule, in wave-schedule.mjs.
 export function githubDeferred(d) {
   if (!d || typeof d !== 'object') return false;
   const labels = Array.isArray(d.labels) ? d.labels.map((l) => typeof l === 'string' ? l : String(l && l.name || '')) : [];
   if (labels.some((l) => DEFERRED_LABEL.test(l.trim()))) return true;
-  return DEFERRED_TEXT.test(String(d.body || ''));
+  return deferredText(d.body);
 }
 
 const ms = value => {
