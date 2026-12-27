@@ -75,6 +75,21 @@
       "login": "arch10x[bot]",
       "aliases": [],
       "outside": true
+    },
+    "voice": {
+      "login": null,
+      "aliases": [
+        "Voice",
+        "voice"
+      ]
+    },
+    "lookout": {
+      "login": null,
+      "aliases": [
+        "Lookout",
+        "lookout",
+        "lookout0x"
+      ]
     }
   },
   "_note_routing": "The routing map: each seat once, with its real GitHub login (App seats as their bot login, people by handle; null = no GitHub login, reached in the inner loop only) and its nicknames as aliases. burst-live resolves every login against GitHub at startup and on each audit, refuses an unresolved entry and flags it on the board; GET /routing serves it read-only. Look a login up there before you @-mention anyone, never from memory. Logins verified against the GitHub users API on 2026-10-14: forge0x1[bot], critic0x[bot], herald0x[bot], arch10x[bot] exist; blinky has no App login found (null).",
@@ -213,6 +228,19 @@
         "@magnet"
       ],
       "reason": "hangar / listing ask for magnet"
+    },
+    "voice": {
+      "needles": [
+        "@voice"
+      ],
+      "reason": "ask for voice"
+    },
+    "lookout": {
+      "needles": [
+        "@lookout",
+        "@lookout0x"
+      ],
+      "reason": "ask for lookout"
     }
   },
   "pr_heads": {
