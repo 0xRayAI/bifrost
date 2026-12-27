@@ -9,7 +9,9 @@
     "herald",
     "magnet",
     "sound",
-    "arch1"
+    "arch1",
+    "voice",
+    "lookout"
   ],
   "board": [
     "blinky",
@@ -41,6 +43,8 @@
     "mill": "implementer",
     "near": "NEAR scout",
     "nibbler": "feed scout",
-    "herald": "outreach"
+    "herald": "outreach",
+    "voice": "voice",
+    "lookout": "lookout"
   }
 }
