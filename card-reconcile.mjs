@@ -1,4 +1,4 @@
-import { DEFERRED_LABEL, deferredText } from './wave-schedule.mjs';
+import { DEFERRED_LABEL, deferredText, hasDeferredGate, releasedVersions } from './wave-schedule.mjs';
 // Reconcile the server-owned board with GitHub. Packet cards can outlive the feed window
 // or belong to a repository the collector does not poll.
 const CLOSE = new Set(['merged', 'pr_close', 'issue_close', 'pr_closed', 'issue_closed', 'closed']);
@@ -6,11 +6,11 @@ const REOPEN = new Set(['reopen', 'pr_reopen', 'issue_reopen', 'reopened']);
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY = 86400000;
 // #189/#191: deferred-backlog mark (line-anchored "Priority: backlog, after v5" or a backlog label). One rule, in wave-schedule.mjs.
-export function githubDeferred(d) {
+export function githubDeferred(d, released = []) {
   if (!d || typeof d !== 'object') return false;
   const labels = Array.isArray(d.labels) ? d.labels.map((l) => typeof l === 'string' ? l : String(l && l.name || '')) : [];
   if (labels.some((l) => DEFERRED_LABEL.test(l.trim()))) return true;
-  return deferredText(d.body);
+  return deferredText(d.body, released);
 }
 
 const ms = value => {
@@ -153,6 +153,24 @@ export function createGithubCardReader({ api, token, fetchImpl = (...args) => fe
     }
   }
 
+  // #192: published releases decide whether a Post-<version> gate is still closed. Read only when a gated issue is seen.
+  const releaseCache = new Map();
+  async function releasedFor(ref, d) {
+    if (!d || !hasDeferredGate(d.body)) return [];
+    const repo = String(ref.repo || '').toLowerCase();
+    const cached = releaseCache.get(repo);
+    if (cached && now() - cached.at < 5 * 60000) return cached.promise;
+    const promise = (async () => {
+      try {
+        const res = await get('/repos/' + ref.repo + '/releases?per_page=100');
+        if (res.status === 200 && Array.isArray(res.data)) return releasedVersions(res.data);
+      } catch { /* unknown release state keeps the gate closed */ }
+      return cached ? cached.promise : [];
+    })();
+    releaseCache.set(repo, { at: now(), promise });
+    return promise;
+  }
+
   async function item(ref) {
     const started = now();
     const res = await get('/repos/' + ref.repo + '/issues/' + ref.number);
@@ -160,8 +178,9 @@ export function createGithubCardReader({ api, token, fetchImpl = (...args) => fe
     if (res.status !== 200 || !d || typeof d !== 'object' || Number(d.number) !== ref.number) return null;
     if (d.state !== 'open' && d.state !== 'closed') return null;
     const closed = d.state === 'closed';
+    const released = closed ? [] : await releasedFor(ref, d);
     return {
-      deferred: !closed && githubDeferred(d),
+      deferred: !closed && githubDeferred(d, released),
       closed,
       t: closed ? (ms(d.closed_at) || ms(d.updated_at) || started) : (ms(d.updated_at) || started),
       observedAt: started,
@@ -178,7 +197,8 @@ export function createGithubCardReader({ api, token, fetchImpl = (...args) => fe
       for (const row of res.data) {
         if (!row || !Number.isSafeInteger(Number(row.number)) || Number(row.number) < 1) return null;
         open.add(Number(row.number));
-        if (githubDeferred(row)) open.deferred.add(Number(row.number));
+        const released = await releasedFor({ repo }, row);
+        if (githubDeferred(row, released)) open.deferred.add(Number(row.number));
       }
       if (!res.next && res.data.length < 100) return open;
       if (!res.next) return open;
