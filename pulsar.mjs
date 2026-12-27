@@ -121,6 +121,21 @@ export function pickNext(state, opts = {}) {
   return ranked.length ? ranked[0].seat : null;
 }
 
+/** A seat put on the table by onboarding (#189) that has never held the pulsar. */
+function seededOnly(row) {
+  return !!(row && row.seeded && row.lastHeldAt == null);
+}
+
+/**
+ * Fallback pick when recovery has no responsible seat: the next eligible seat that was already on the table
+ * before onboarding (or has held since). Onboarded seats that never held are reachable by pass, hammer, and
+ * confer rotation, but recovery does not hand them a wave they own none of.
+ */
+function pickFallback(state, opts = {}) {
+  const ranked = rankEligible(state, opts).filter((row) => !seededOnly(state.table[row.seat]));
+  return ranked.length ? ranked[0].seat : null;
+}
+
 function give(state, seat, wave, now) {
   if (!seat || !wave) {
     state.holder = null;
@@ -128,6 +143,7 @@ function give(state, seat, wave, now) {
   }
   const row = rowOf(state, seat);
   row.lastHeldAt = now;
+  if (row.seeded) delete row.seeded;
   state.holder = { seat, wave, claimedAt: iso(now), mark: MARK };
   return seat;
 }
@@ -184,7 +200,7 @@ export function recoverPulsar(state, { now = Date.now(), currentWave = null, pre
     const row = next.table[want];
     if (!row || !isLocked(row, now)) picked = want;
   }
-  if (!picked) picked = pickNext(next, { now });
+  if (!picked) picked = pickFallback(next, { now });
   if (!picked) return { changed: false, state: next, picked: null };
   give(next, picked, currentWave, now);
   note(next, { kind: 'recover', seat: picked, wave: String(currentWave), preferred: !!(want && picked === want), at: iso(now) });
@@ -297,6 +313,57 @@ export function hammerPulsar(state, { action, seat, now = Date.now(), currentWav
   return { ok: true, status: 200, state: next };
 }
 
+/** Working seats that belong on the pulsar table (#189). */
+export const PULSAR_WORKING_SEATS = ['forge', 'critic', 'voice'];
+
+/**
+ * #189: onboard the working seats onto the table without a pass (pass is refused with 409 while the pulsar is held).
+ * Existing rows keep their score, streak, last hold, and lockout. Only missing rows are added, at the default score.
+ */
+export function onboardPulsarSeats(state, seats = PULSAR_WORKING_SEATS) {
+  const next = clone(state);
+  if (!next.table || typeof next.table !== 'object') next.table = {};
+  const added = [];
+  for (const seat of Array.isArray(seats) ? seats : []) {
+    const id = String(seat || '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(id) || next.table[id]) continue;
+    rowOf(next, id).seeded = true;
+    added.push(id);
+  }
+  if (added.length) note(next, { kind: 'onboard', seats: added, at: iso(Date.now()) });
+  return { changed: added.length > 0, state: next, added };
+}
+
+/**
+ * #189: a hold that recovery gave to a fallback seat (preferred: false, the seat owns none of the wave's cards)
+ * moves to the wave's responsible seat once that seat is known, on the same wave or on the wave that replaced it.
+ * A hold taken by pass, confer, hammer, or a preferred recovery is left alone. A locked responsible seat is not given it.
+ */
+export function routeFallbackHold(state, { now = Date.now(), currentWave = null, prefer = '' } = {}) {
+  const next = clone(state);
+  settleLockouts(next, now);
+  const want = String(prefer || '').trim().toLowerCase();
+  if (!next.holder || !currentWave || !want || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(want)) return { changed: false, state: next };
+  if (next.holder.seat === want) return { changed: false, state: next };
+  let fallback = false;
+  for (let i = next.history.length - 1; i >= 0; i--) {
+    const h = next.history[i];
+    if (!h || typeof h !== 'object') continue;
+    if (h.kind === 'onboard') continue;
+    if (h.kind === 'recover' && h.seat === next.holder.seat && String(h.wave) === String(next.holder.wave)) fallback = h.preferred === false;
+    else if (h.kind === 'route' && h.seat === next.holder.seat && String(h.wave) === String(next.holder.wave)) fallback = false;
+    break;
+  }
+  if (!fallback) return { changed: false, state: next };
+  const row = next.table[want];
+  if (row && isLocked(row, now)) return { changed: false, state: next };
+  const from = next.holder.seat;
+  const heldWave = next.holder.wave;
+  give(next, want, currentWave, now);
+  note(next, { kind: 'route', seat: want, from, wave: String(currentWave), heldWave: String(heldWave), at: iso(now) });
+  return { changed: true, state: next, picked: want };
+}
+
 export function normalizePulsar(raw) {
   const base = emptyPulsar();
   if (!raw || typeof raw !== 'object') return base;
@@ -319,6 +386,7 @@ export function normalizePulsar(raw) {
         lockedUntilMs: row.lockedUntilMs ?? null,
         hammerUsedInLockout: !!row.hammerUsedInLockout,
       };
+      if (row.seeded && row.lastHeldAt == null) base.table[seat].seeded = true;
     }
   }
   if (Array.isArray(raw.history)) base.history = raw.history.slice(-HISTORY_CAP);

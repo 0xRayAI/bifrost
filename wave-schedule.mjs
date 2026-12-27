@@ -724,7 +724,7 @@ export function scheduleWaves(incoming, seed, opts = {}) {
   const nudgeMs = opts.nudgeMs > 0 ? opts.nudgeMs : 60 * 60000;
   const expireMs = opts.expireMs > 0 ? opts.expireMs : PLAN_EXPIRE_MS;
   const quiet = burnQuiet(opts.weeklyBurn);
-  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped };
+  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped, deferred: opts.deferred };
   let replenished = null;
   if (Array.isArray(opts.dynamic)) {
     replenished = replenishWaves(seed, incoming, opts.dynamic, { ...statusOpts, k: opts.k, env: opts.env, now });
@@ -888,7 +888,45 @@ export function backlogSkipReason(card, opts = {}) {
   const tripped = opts.tripped;
   const key = keyOfCard(card);
   if (tripped && key && (typeof tripped.has === 'function' ? tripped.has(key) : Array.isArray(tripped) && tripped.includes(key))) return 'needs_human';
+  if (deferredBacklog(card, opts)) return 'deferred';
   return '';
+}
+
+// #189: an issue marked deferred backlog ("Priority: backlog, after v5") is not actionable wave work.
+// The collector does not store issue bodies, so the server also records the mark from its GitHub card read
+// (opts.deferred: a Set/array of repo#n keys). Card fields are checked too, for cards that carry the text.
+// #191 review: only a line-anchored Priority field marks deferred work ("Priority: backlog, after v5").
+// Prose that mentions "after v5" or "deferred backlog" (bifrost#189's own bug report) is live work.
+// One copy: card-reconcile.mjs imports DEFERRED_LABEL and deferredText from here.
+export const DEFERRED_LABEL = /^(backlog|deferred|after[- ]v\d+|icebox)$/i;
+export const DEFERRED_TEXT = /^[ \t]*(?:[-*][ \t]*)?(?:\*\*|__)?priority(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(?:backlog|deferred|after[ -]v\d+)\b/im;
+
+function keyListed(set, key) {
+  if (!set || !key) return false;
+  if (typeof set.has === 'function') return set.has(key) || set.has(String(key).toLowerCase());
+  return Array.isArray(set) && set.some((k) => String(k).toLowerCase() === String(key).toLowerCase());
+}
+
+export function deferredText(text) {
+  return DEFERRED_TEXT.test(String(text || ''));
+}
+
+export function deferredBacklog(card, opts = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (card.deferred === true) return true;
+  if (keyListed(opts.deferred, keyOfCard(card))) return true;
+  if (labelList(card).some((label) => DEFERRED_LABEL.test(label))) return true;
+  const packet = card.packet && typeof card.packet === 'object' ? card.packet : {};
+  const text = [card.title, card.body, typeof card.priority === 'string' ? 'priority: ' + card.priority : '', packet.constraints, packet.goal]
+    .filter((part) => typeof part === 'string' && part).join('\n');
+  return deferredText(text);
+}
+
+/** A card whose packet names the seat that does the work (RACI R, else next owner). */
+export function packetAssigned(card) {
+  const packet = card && card.packet && typeof card.packet === 'object' ? card.packet : {};
+  if (/(?:^|[\s,;])R\s*[=:]\s*[^\s,;]+/i.test(String(packet.raci || ''))) return true;
+  return !!String(packet['next owner'] || packet.next_owner || '').trim();
 }
 
 export function backlogEligible(card, opts = {}) {
@@ -916,6 +954,10 @@ export function rankBacklogCards(cards, opts = {}) {
     rows.push(card);
   }
   rows.sort((a, b) => {
+    // #189: actionable cards with a packet R (or next owner) come before unassigned cards.
+    const aa = packetAssigned(a) ? 0 : 1;
+    const ba = packetAssigned(b) ? 0 : 1;
+    if (aa !== ba) return aa - ba;
     const pa = priorityScore(a);
     const pb = priorityScore(b);
     if (pa !== pb) return pa - pb;
@@ -957,6 +999,23 @@ function dynamicWaveLive(rec, cards, opts) {
   return false;
 }
 
+/** True when the wave has at least one open deferred-backlog card and no open actionable card. */
+function deferredOnly(rec, cards, opts) {
+  let deferred = false;
+  for (const wanted of rec.cards) {
+    const found = findCard(wanted, cards);
+    if (!found) {
+      if (knownSettled(wanted, cards, opts)) continue;
+      return false;
+    }
+    if (cardClosed(found)) continue;
+    if (typeof opts.closed === 'function' && opts.closed(found)) continue;
+    if (deferredBacklog(found, opts)) { deferred = true; continue; }
+    if (backlogEligible(found, opts)) return false;
+  }
+  return deferred;
+}
+
 function viewOf(rec) {
   return { rank: rec.rank, wave: rec.id, title: rec.title, cards: rec.cards.map((c) => c.key), dynamic: true };
 }
@@ -968,15 +1027,32 @@ function viewOf(rec) {
  */
 export function replenishWaves(seed, cards, dynamic, opts = {}) {
   const records = normalizeDynamic(dynamic);
-  const statusOpts = { prior: opts.prior, closed: opts.closed };
+  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped, deferred: opts.deferred };
   const seeded = rankedBacklog(seed, cards, statusOpts)[0] || null;
   if (seeded) return { wave: seeded, idle: false, seeded: true, dynamic: records, changed: false };
   let changed = false;
   for (const rec of records) {
     if (rec.settled) continue;
-    if (!dynamicWaveLive(rec, cards, opts)) { rec.settled = true; changed = true; }
+    // A wave parked only on deferred backlog is refilled below instead of being settled.
+    if (!dynamicWaveLive(rec, cards, opts) && !deferredOnly(rec, cards, opts)) { rec.settled = true; changed = true; }
   }
-  const live = records.find((rec) => !rec.settled);
+  let live = records.find((rec) => !rec.settled);
+  // #189: a synthesized wave whose open cards are all deferred backlog ("after v5") does not trap the board.
+  // It keeps its wave id and takes the next actionable cards, so the holder and its wave stay aligned.
+  // With nothing actionable left it settles (clean IDLE, or a later wave once work appears).
+  if (live && deferredOnly(live, cards, opts)) {
+    const k = dynamicWaveSize(opts.env || {}, opts);
+    const picked = rankBacklogCards(cards, opts).slice(0, k);
+    changed = true;
+    if (!picked.length) {
+      live.settled = true;
+      live = null;
+    } else {
+      live.title = picked.map((c) => String(c.title || keyOfCard(c))).join('; ').slice(0, 120);
+      live.cards = picked.map((c) => ({ key: keyOfCard(c), repo: String(c.repo), number: Number(c.number), title: String(c.title || '').slice(0, 120) }));
+      live.synthesized_at = Number(opts.now) || Date.now();
+    }
+  }
   if (live) return { wave: viewOf(live), idle: false, seeded: false, dynamic: records, changed };
   const k = dynamicWaveSize(opts.env || {}, opts);
   const picked = rankBacklogCards(cards, opts).slice(0, k);

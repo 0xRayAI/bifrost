@@ -1,9 +1,17 @@
+import { DEFERRED_LABEL, deferredText } from './wave-schedule.mjs';
 // Reconcile the server-owned board with GitHub. Packet cards can outlive the feed window
 // or belong to a repository the collector does not poll.
 const CLOSE = new Set(['merged', 'pr_close', 'issue_close', 'pr_closed', 'issue_closed', 'closed']);
 const REOPEN = new Set(['reopen', 'pr_reopen', 'issue_reopen', 'reopened']);
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY = 86400000;
+// #189/#191: deferred-backlog mark (line-anchored "Priority: backlog, after v5" or a backlog label). One rule, in wave-schedule.mjs.
+export function githubDeferred(d) {
+  if (!d || typeof d !== 'object') return false;
+  const labels = Array.isArray(d.labels) ? d.labels.map((l) => typeof l === 'string' ? l : String(l && l.name || '')) : [];
+  if (labels.some((l) => DEFERRED_LABEL.test(l.trim()))) return true;
+  return deferredText(d.body);
+}
 
 const ms = value => {
   const t = typeof value === 'string' ? Date.parse(value) : NaN;
@@ -153,6 +161,7 @@ export function createGithubCardReader({ api, token, fetchImpl = (...args) => fe
     if (d.state !== 'open' && d.state !== 'closed') return null;
     const closed = d.state === 'closed';
     return {
+      deferred: !closed && githubDeferred(d),
       closed,
       t: closed ? (ms(d.closed_at) || ms(d.updated_at) || started) : (ms(d.updated_at) || started),
       observedAt: started,
@@ -162,12 +171,14 @@ export function createGithubCardReader({ api, token, fetchImpl = (...args) => fe
 
   async function openList(repo) {
     const open = new Set();
+    open.deferred = new Set();
     for (let page = 1; page <= 20; page++) {
       const res = await get('/repos/' + repo + '/issues?state=open&per_page=100&page=' + page);
       if (res.status !== 200 || !Array.isArray(res.data)) return null;
       for (const row of res.data) {
         if (!row || !Number.isSafeInteger(Number(row.number)) || Number(row.number) < 1) return null;
         open.add(Number(row.number));
+        if (githubDeferred(row)) open.deferred.add(Number(row.number));
       }
       if (!res.next && res.data.length < 100) return open;
       if (!res.next) return open;
@@ -193,7 +204,7 @@ export function createGithubCardReader({ api, token, fetchImpl = (...args) => fe
         if (!open) continue;
         candidates = [];
         for (const ref of rows) {
-          if (open.has(ref.number)) out.set(ref.key, { closed: false, t: started, observedAt: started, merged: false });
+          if (open.has(ref.number)) out.set(ref.key, { closed: false, t: started, observedAt: started, merged: false, deferred: open.deferred.has(ref.number) });
           else candidates.push(ref);
         }
       }
