@@ -19,7 +19,8 @@ import { seatPresence, presentSeat, foldSeatTouch, fleetConfigOf, configuredRost
 import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateItem, workEventToItem, cardNoNudge, workItemNewer } from './source.mjs';
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
-import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource } from './wave-schedule.mjs';
+import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource } from './wave-schedule.mjs';
+import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -985,7 +986,40 @@ const seatIdOf = name => { const t = String(name || '').toLowerCase().replace(/[
     if (OPERATOR_NAMES.has(w) && operatorSeat()) return operatorSeat();
     if (SEAT_ALIAS[w]) return SEAT_ALIAS[w];
   } return null; };
+
 const STATE_DIR = path.join(process.env.MESH_DATA_DIR || '/data', 'live');
+const PULSAR_FILE = path.join(STATE_DIR, 'pulsar.json');
+let pulsarState = emptyPulsar();
+function loadPulsar() {
+  try {
+    if (!fs.existsSync(PULSAR_FILE)) { pulsarState = emptyPulsar(); return; }
+    pulsarState = normalizePulsar(JSON.parse(fs.readFileSync(PULSAR_FILE, 'utf8')));
+  } catch (e) {
+    console.log('pulsar: state unreadable, starting empty ' + ((e && e.code) || 'json'));
+    pulsarState = emptyPulsar();
+  }
+}
+function savePulsar() {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = PULSAR_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(pulsarState, null, 2) + '\n');
+  fs.renameSync(tmp, PULSAR_FILE);
+}
+function currentBoardWave() {
+  const cur = nextWave(WAVE_SEED, bfCards);
+  return cur && cur.wave ? String(cur.wave) : null;
+}
+function ingestOwner(req) {
+  const hs = req.headers['x-live-ingest'];
+  return typeof hs === 'string' && !!hs && !!INGEST_SECRET && safeEq(hs, INGEST_SECRET);
+}
+function pulsarSeatName(name) {
+  const id = String(name || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(id)) return '';
+  return id;
+}
+loadPulsar();
+
 let fleetMode = { mode: 'lights-on', route: 'none', by: 'default', at: '', source: 'default', boundary: '' };
 function loadFleetMode() {
   try {
@@ -4804,6 +4838,56 @@ async function handle(req, res) {
     seq++; header = mergedHeader(); fullDirty = true;
     return json(req, res, 200, fleetMode);
   }
+
+  if (p === '/pulsar' && (m === 'GET' || m === 'HEAD')) {
+    settleLockouts(pulsarState, Date.now());
+    return json(req, res, 200, viewPulsar(pulsarState, { now: Date.now(), currentWave: currentBoardWave() }));
+  }
+  if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
+    if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+    const owner = ingestOwner(req);
+    let who = '';
+    if (!owner) {
+      try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    }
+    const coord = cosSeat();
+    const review = reviewSeat();
+    if (p === '/pulsar/pass') {
+      if (!owner && (!coord || who !== coord)) { req.resume(); return json(req, res, 403, { error: 'pass is owner or coordinator only' }); }
+    } else if (p === '/pulsar/confer') {
+      if (!review || who !== review) { req.resume(); return json(req, res, 403, { error: 'confer is the review seat only' }); }
+    } else {
+      const holder = pulsarState.holder && pulsarState.holder.seat;
+      if (who && holder && who === holder) { req.resume(); return json(req, res, 403, { error: 'holder cannot override the confer' }); }
+      if (!owner && (!review || who !== review)) { req.resume(); return json(req, res, 403, { error: 'hammer is owner or review seat only' }); }
+      if (!owner && coord && who === coord && who !== review) { req.resume(); return json(req, res, 403, { error: 'coordinator cannot override the confer' }); }
+    }
+    let d;
+    try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); }
+    catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
+    if (!d || typeof d !== 'object') return json(req, res, 400, { error: 'invalid json' });
+    const now = Date.now();
+    const wave = currentBoardWave();
+    const by = owner ? (ownerName() || 'owner') : who;
+    let result;
+    if (p === '/pulsar/pass') {
+      const seat = pulsarSeatName(d.seat);
+      if (!seat) return json(req, res, 400, { error: 'seat required' });
+      result = passPulsar(pulsarState, { seat, wave, now, by });
+    } else if (p === '/pulsar/confer') {
+      result = conferPulsar(pulsarState, { verdict: d.verdict, now, currentWave: wave, by });
+    } else {
+      const seat = pulsarSeatName(d.seat);
+      if (!seat) return json(req, res, 400, { error: 'seat required' });
+      result = hammerPulsar(pulsarState, { action: d.action, seat, now, currentWave: wave, by });
+    }
+    if (!result.ok) return json(req, res, result.status, { error: result.error });
+    pulsarState = result.state;
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
+  }
+
   if (p === '/healthz' && (m === 'GET' || m === 'HEAD')) {
     const body = healthBody();
     return send(req, res, body.ok ? 200 : 503, 'application/json; charset=utf-8', JSON.stringify(body));
