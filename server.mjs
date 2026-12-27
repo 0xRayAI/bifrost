@@ -2112,6 +2112,33 @@ const readGithubCards = createGithubCardReader({
   api: GITHUB_API,
   token: () => process.env.GITHUB_READ_TOKEN || '',
 });
+// Seeded wave cards that closed before this process started, and then left the board, are in neither
+// bfCards nor closed-cards.json. waveSeedCardSettled cannot see them, so nextWave stays pinned on that
+// seed wave and replenishWaves never runs. Ask GitHub for those refs on the existing reconciliation pass.
+function seedCardRef(card) {
+  return githubCardRef(card && card.kind ? card : { ...(card || {}), kind: 'issue' });
+}
+function boardHasGithubRef(ref) {
+  return bfCards.some((card) => {
+    const got = githubCardRef(card);
+    if (got && got.key === ref.key) return true;
+    return String(card && card.key || '').toLowerCase() === ref.key;
+  });
+}
+function queueUnsettledSeedCards() {
+  const waves = Array.isArray(WAVE_SEED && WAVE_SEED.waves) ? WAVE_SEED.waves : [];
+  for (const wave of waves) {
+    for (const card of Array.isArray(wave && wave.cards) ? wave.cards : []) {
+      const ref = seedCardRef(card);
+      if (!ref || boardHasGithubRef(ref)) continue;
+      const saved = githubCardStates.get(ref.key);
+      if (saved && saved.closed) continue;
+      const known = githubCardState(ref.key);
+      if (known && known.closed) continue;
+      githubCardQueue.set(ref.key, ref);
+    }
+  }
+}
 async function syncGithubCards(periodic = false) {
   syncBoardClosures();
   if (!githubCardSyncEnabled()) return;
@@ -2138,6 +2165,7 @@ async function syncGithubCards(periodic = false) {
       githubCardLastFull = Date.now();
     }
   }
+  queueUnsettledSeedCards();
   if (githubCardSyncRunning || !githubCardQueue.size) return;
   githubCardSyncRunning = true;
   const refs = [...githubCardQueue.values()];
@@ -2172,6 +2200,8 @@ async function syncGithubCards(periodic = false) {
     if (boardChanged || reopened.size) {
       header = mergedHeader(); fullDirty = true;
     }
+    // Seed closures recorded above change the board wave. Bridge that edge now, not on the next tick.
+    try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
   } catch (e) {
     console.log('cards: GitHub reconciliation failed ' + ((e && e.code) || (e && e.name) || 'error'));
   } finally {
