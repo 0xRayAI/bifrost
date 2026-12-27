@@ -907,8 +907,52 @@ function keyListed(set, key) {
   return Array.isArray(set) && set.some((k) => String(k).toLowerCase() === String(key).toLowerCase());
 }
 
-export function deferredText(text) {
-  return DEFERRED_TEXT.test(String(text || ''));
+// #192: a line-anchored Milestone / Gate, Milestone, or Gate field whose value starts with "Post-<version> backlog"
+// defers the card while that version is unreleased. Prose that mentions post-5.0.0 stays live.
+export const DEFERRED_GATE_TEXT = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*|__)?(?:milestone(?:[ \t]*\/[ \t]*gate)?|gate)(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(?:\*\*|__)?post-`?v?(\d+(?:\.\d+){0,2})`?[ \t]+backlog\b/gim;
+
+function versionParts(v) {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(String(v || '').trim());
+  return m ? [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)] : null;
+}
+
+/** Published, non-draft, non-prerelease product versions from a GitHub releases list. */
+export function releasedVersions(releases) {
+  const out = [];
+  for (const r of Array.isArray(releases) ? releases : []) {
+    if (!r || r.draft || r.prerelease) continue;
+    const tag = String(r.tag_name || '').trim();
+    if (versionParts(tag)) out.push(tag.replace(/^v/, ''));
+  }
+  return out;
+}
+
+function versionReleased(version, released) {
+  const want = versionParts(version);
+  if (!want) return false;
+  for (const v of Array.isArray(released) ? released : []) {
+    const have = versionParts(v);
+    if (!have) continue;
+    for (let i = 0; i < 3; i++) {
+      if (have[i] > want[i]) return true;
+      if (have[i] < want[i]) break;
+      if (i === 2) return true;
+    }
+  }
+  return false;
+}
+
+export function hasDeferredGate(text) {
+  return [...String(text || '').matchAll(DEFERRED_GATE_TEXT)].length > 0;
+}
+
+export function deferredText(text, released = []) {
+  const s = String(text || '');
+  if (DEFERRED_TEXT.test(s)) return true;
+  for (const m of s.matchAll(DEFERRED_GATE_TEXT)) {
+    if (!versionReleased(m[1], released)) return true;
+  }
+  return false;
 }
 
 export function deferredBacklog(card, opts = {}) {
@@ -919,7 +963,7 @@ export function deferredBacklog(card, opts = {}) {
   const packet = card.packet && typeof card.packet === 'object' ? card.packet : {};
   const text = [card.title, card.body, typeof card.priority === 'string' ? 'priority: ' + card.priority : '', packet.constraints, packet.goal]
     .filter((part) => typeof part === 'string' && part).join('\n');
-  return deferredText(text);
+  return deferredText(text, opts.released || []);
 }
 
 /** A card whose packet names the seat that does the work (RACI R, else next owner). */
