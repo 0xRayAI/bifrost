@@ -28,8 +28,15 @@ const num = (env, name) => {
   return Number.isFinite(n) && n >= 0 ? n : null;
 };
 
+// Daily board wake budget (America/Chicago day). Default 120 webhook wakes per day; 0 disables it.
+export const DEFAULT_DAILY_WAKE_CAP = 120;
+// critic_fail bounces per repo#n before the existing breaker parks the card as needs_human. 0 disables it.
+export const DEFAULT_MAX_CRITIC_BOUNCES = 3;
+
 export function wakeConfig(env = {}) {
   const raw = env.BIFROST_WAKES == null ? '' : String(env.BIFROST_WAKES).trim().toLowerCase();
+  const daily = num(env, 'BIFROST_DAILY_WAKE_CAP');
+  const bounces = num(env, 'BIFROST_MAX_CRITIC_BOUNCES');
   const batchS = num(env, 'WAKE_BATCH_S');
   const debounceS = num(env, 'WAKE_DEBOUNCE_S');
   const coolS = num(env, 'WAKE_KIND_COOLDOWN_S');
@@ -43,7 +50,71 @@ export function wakeConfig(env = {}) {
     maxPerHour: max != null ? max : 6,
     turnOpenMs: (turnMin != null ? turnMin : 20) * 60000,
     statMs: (statH != null ? statH : 24) * 3600000,
+    dailyWakeCap: daily != null ? Math.floor(daily) : DEFAULT_DAILY_WAKE_CAP,
+    maxCriticBounces: bounces != null ? Math.floor(bounces) : DEFAULT_MAX_CRITIC_BOUNCES,
   };
+}
+
+/** America/Chicago calendar day, YYYY-MM-DD. */
+export function chicagoDay(ms) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+}
+
+/** Delivered webhook wakes (batches) on the Chicago day of now, across every seat. */
+export function dailyWakeCount(state, now = Date.now()) {
+  const day = chicagoDay(now);
+  let n = 0;
+  for (const arr of state.sentAt.values()) for (const t of arr || []) if (Number.isFinite(t) && t <= now && chicagoDay(t) === day) n++;
+  return n;
+}
+
+export function dailyCapReached(state, now, cfg) {
+  const cap = cfg && Number.isFinite(cfg.dailyWakeCap) ? cfg.dailyWakeCap : DEFAULT_DAILY_WAKE_CAP;
+  if (!(cap > 0)) return false;
+  return dailyWakeCount(state, now) >= cap;
+}
+
+const isCriticFail = line => kindOf(line) === 'critic_fail' || typeOf(line) === 'critic_fail';
+const isMergeLine = line => kindOf(line) === 'merge' || typeOf(line) === 'merge';
+
+function bounceMaps(state) {
+  if (!state.bounces) state.bounces = new Map();
+  if (!state.bounceTrip) state.bounceTrip = new Map();
+  return state;
+}
+
+/** repo#n keys parked as needs_human by the critic_fail bounce breaker. */
+export function trippedCards(state) {
+  return new Set(state && state.bounceTrip ? state.bounceTrip.keys() : []);
+}
+
+export function clearBounce(state, key) {
+  bounceMaps(state);
+  const had = state.bounceTrip.delete(key);
+  state.bounces.delete(key);
+  return had;
+}
+
+/**
+ * Count one critic_fail bounce per distinct critic_fail line id on repo#n.
+ * At the cap the existing breaker parks the card: bounceTrip holds it until a person comments or it merges.
+ * Returns true only on the transition that trips (one needs_human line).
+ */
+export function noteBounce(state, line, now, cfg) {
+  const cap = cfg && Number.isFinite(cfg.maxCriticBounces) ? cfg.maxCriticBounces : DEFAULT_MAX_CRITIC_BOUNCES;
+  if (!(cap > 0) || !isCriticFail(line)) return false;
+  const key = repoKey(line);
+  if (!line || !line.repo || /#0$/.test(key)) return false;
+  bounceMaps(state);
+  const id = String(line.id || '') || ('sha:' + (shaOf(line) || String(now)));
+  const rows = state.bounces.get(key) || [];
+  if (!rows.includes(id)) rows.push(id);
+  state.bounces.set(key, rows.slice(-50));
+  if (rows.length >= cap && !state.bounceTrip.has(key)) {
+    state.bounceTrip.set(key, { since: now, count: rows.length });
+    return true;
+  }
+  return false;
 }
 
 export function defaultIssueSeat(env = {}) {
@@ -109,6 +180,7 @@ export function createWakeState() {
   return {
     sentSha: new Map(), queuedSha: new Map(), cool: new Map(), sentAt: new Map(), turnOpen: new Map(),
     commentSha: new Map(), seatComments: new Map(), breaker: new Map(), woken: new Set(),
+    bounces: new Map(), bounceTrip: new Map(),
     hold: [], sent: [], skips: [],
   };
 }
@@ -476,6 +548,7 @@ export function commentGuard(wake, state, now, cfg) {
   const brk = state.breaker.get(key);
   if (isCommentLine(line) && !isSeatComment(line, cfg)) {
     if (brk) state.breaker.delete(key);   // a person spoke: the pause on this repo#n ends
+    clearBounce(state, key);              // ...and a bounce-parked card is released
     return null;
   }
   const outsideTarget = isExternalSeat(seat, cfg);   // a seat outside the fleet is never filtered and never paused
@@ -517,6 +590,20 @@ export function gateLine(wake, state, now, cfg) {
   if (cfg.paused) return { op: 'skip', reason: 'paused', seat, line };
   const guard = commentGuard(wake, state, now, cfg);
   if (guard) return guard;
+  // critic_fail bounce breaker, on the same breaker path: parked cards stop waking until reset.
+  const bkey = repoKey(line);
+  if (line && line.repo && !/#0$/.test(bkey)) {
+    if (isMergeLine(line)) clearBounce(state, bkey);
+    else if (isCriticFail(line)) {
+      const tripped = noteBounce(state, line, now, cfg);
+      if (tripped) return { op: 'skip', reason: 'bounce_breaker', seat, line, needsHuman: true, bounce: true };
+    }
+    if (state.bounceTrip && state.bounceTrip.has(bkey) && !isNeedsHuman(line) && !isClockLine(line)) {
+      return { op: 'skip', reason: 'bounce_breaker', seat, line };
+    }
+  }
+  // Daily board wake budget: once the Chicago day has spent its wakes, extra wakes are skipped, not queued.
+  if (!isNeedsHuman(line) && dailyCapReached(state, now, cfg)) return { op: 'skip', reason: 'daily_cap', seat, line };
   const clock = isLadder(line);
   const turnAt = state.turnOpen.get(seat) || 0;
   const inTurn = !!(turnAt && now - turnAt < cfg.turnOpenMs);
@@ -674,7 +761,11 @@ export function dumpBreaker(state, now = Date.now()) {
       breaker[key] = { until: brk.until, since: Number.isFinite(brk.since) ? brk.since : now };
     }
   }
-  return { seatComments, breaker };
+  const bounces = {};
+  for (const [key, rows] of state.bounces || []) if (Array.isArray(rows) && rows.length) bounces[key] = rows.slice(-50);
+  const bounceTrip = {};
+  for (const [key, trip] of state.bounceTrip || []) if (trip) bounceTrip[key] = { since: Number(trip.since) || now, count: Number(trip.count) || 0 };
+  return { seatComments, breaker, bounces, bounceTrip };
 }
 
 export function restoreBreaker(state, dump, now = Date.now()) {
@@ -688,5 +779,12 @@ export function restoreBreaker(state, dump, now = Date.now()) {
     if (brk && Number.isFinite(brk.until) && brk.until > now) {
       state.breaker.set(key, { until: brk.until, since: Number.isFinite(brk.since) ? brk.since : now });
     }
+  }
+  bounceMaps(state);
+  for (const [key, rows] of Object.entries(dump.bounces || {})) {
+    if (Array.isArray(rows) && rows.length) state.bounces.set(key, rows.map(String).slice(-50));
+  }
+  for (const [key, trip] of Object.entries(dump.bounceTrip || {})) {
+    if (trip && typeof trip === 'object') state.bounceTrip.set(key, { since: Number(trip.since) || now, count: Number(trip.count) || 0 });
   }
 }
