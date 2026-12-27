@@ -304,3 +304,106 @@ test('HTTP confer after the held wave closes records yes and picks the next hold
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 });
+
+// #177: a held wave whose cards closed and left the board must stop counting as open.
+function waveSeedFixture(data, { boardCards, closedStates }) {
+  fs.mkdirSync(path.join(data, 'live'), { recursive: true });
+  const seed = {
+    window: '0 9 * * 1',
+    waves: [
+      { id: 'W2', rank: 2, title: 'held', cards: [{ key: 'acme/app#389', repo: 'acme/app', number: 389, kind: 'issue' }] },
+      { id: 'W3', rank: 3, title: 'next', cards: [{ key: 'acme/app#500', repo: 'acme/app', number: 500, kind: 'issue' }] },
+    ],
+  };
+  const seedFile = path.join(data, 'seed.json');
+  fs.writeFileSync(seedFile, JSON.stringify(seed));
+  fs.writeFileSync(path.join(data, 'live', 'cards.json'), JSON.stringify({ updated_ct: new Date().toISOString(), cards: boardCards }));
+  if (closedStates) {
+    fs.writeFileSync(path.join(data, 'live', 'closed-cards.json'), JSON.stringify({ states: closedStates, originals: [] }));
+  }
+  fs.writeFileSync(path.join(data, 'live', 'pulsar.json'), JSON.stringify({
+    holder: { seat: 'voice', wave: 'W2', claimedAt: '2026-12-01T00:00:00.000Z', mark: '\u{1F52B}' },
+    table: {
+      voice: { score: 1, failStreak: 0, lastHeldAt: 1, lockedUntilWave: null, lockedUntilMs: null, hammerUsedInLockout: false },
+      critic: { score: 1, failStreak: 0, lastHeldAt: null, lockedUntilWave: null, lockedUntilMs: null, hammerUsedInLockout: false },
+    },
+    history: [],
+    lastConfer: null,
+  }));
+  return seedFile;
+}
+
+const waveCard = (number, state = 'live') => ({
+  key: 'acme/app#' + number, repo: 'acme/app', number, kind: 'issue', title: 'card ' + number,
+  state, stage: state === 'closed' ? 'done' : 'open',
+});
+
+async function withWaveServer(fixture, fn) {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pulsar-177-'));
+  const seedFile = waveSeedFixture(data, fixture);
+  const criticKey = 'critic-' + crypto.randomBytes(8).toString('hex');
+  const hash = s => crypto.createHash('sha256').update(s).digest('hex');
+  const srv = start(data, {
+    INGEST_SECRET: crypto.randomBytes(32).toString('hex'),
+    BIFROST_WAVE_SEED: seedFile,
+    SEAT_KEYS: JSON.stringify({ critic: hash(criticKey) }),
+  });
+  try {
+    await srv.ready;
+    await fn({ srv, criticKey });
+  } finally {
+    await stop(srv.child);
+    fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  }
+}
+
+async function conferYes(srv, criticKey) {
+  const res = await fetch(srv.base + '/pulsar/confer', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + criticKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ verdict: 'yes' }),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+test('HTTP held wave stays open while its card is open on the board (#177)', async () => {
+  await withWaveServer({ boardCards: [waveCard(389), waveCard(500)] }, async ({ srv, criticKey }) => {
+    const view = await (await fetch(srv.base + '/pulsar')).json();
+    assert.equal(view.wave, 'W2');
+    assert.equal(view.active, true);
+    assert.equal(view.awaitingConfer, false);
+    const confer = await conferYes(srv, criticKey);
+    assert.equal(confer.status, 409, JSON.stringify(confer.body));
+  });
+});
+
+test('HTTP held wave whose closed card left the board awaits confer and confer rotates (#177)', async () => {
+  // #389 closed on GitHub, recorded by closed-card reconciliation, and pruned from the board.
+  await withWaveServer({
+    boardCards: [waveCard(500)],
+    closedStates: [['acme/app#389', { closed: true, t: Date.now() - 60000, observedAt: Date.now(), merged: false }]],
+  }, async ({ srv, criticKey }) => {
+    const view = await (await fetch(srv.base + '/pulsar')).json();
+    assert.equal(view.wave, 'W3', JSON.stringify(view) + '\n' + srv.logs());
+    assert.equal(view.active, false);
+    assert.equal(view.awaitingConfer, true);
+    const confer = await conferYes(srv, criticKey);
+    assert.equal(confer.status, 200, JSON.stringify(confer.body));
+    assert.equal(confer.body.lastConfer.verdict, 'yes');
+    assert.equal(confer.body.lastConfer.wave, 'W2');
+    assert.ok(confer.body.holder, 'confer picks the next holder');
+    assert.equal(confer.body.holder.wave, 'W3');
+    assert.equal(confer.body.table.voice.score, 2);
+  });
+});
+
+test('HTTP held wave card missing from the board with no settled record stays open (#177)', async () => {
+  await withWaveServer({ boardCards: [waveCard(500)] }, async ({ srv, criticKey }) => {
+    const view = await (await fetch(srv.base + '/pulsar')).json();
+    assert.equal(view.wave, 'W2');
+    assert.equal(view.active, true);
+    assert.equal(view.awaitingConfer, false);
+    const confer = await conferYes(srv, criticKey);
+    assert.equal(confer.status, 409, JSON.stringify(confer.body));
+  });
+});

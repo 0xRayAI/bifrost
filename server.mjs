@@ -1005,8 +1005,18 @@ function savePulsar() {
   fs.writeFileSync(tmp, JSON.stringify(pulsarState, null, 2) + '\n');
   fs.renameSync(tmp, PULSAR_FILE);
 }
+// A seeded wave card that closed and then left the board is settled, not missing-open.
+// cardIsClosed is the scheduler's own check (card state, then the feed's latest close/reopen).
+// githubCardState is the closed-card reconciliation (feed plus the direct GitHub read saved in closed-cards.json),
+// which still knows a card that closed before this process started or whose close event left the feed.
+function waveSeedCardSettled(card) {
+  if (cardIsClosed(card)) return true;
+  const ref = githubCardRef(card && card.kind ? card : { ...(card || {}), kind: 'issue' });
+  const state = ref && githubCardState(ref.key);
+  return !!(state && state.closed);
+}
 function currentBoardWave() {
-  const cur = nextWave(WAVE_SEED, bfCards);
+  const cur = nextWave(WAVE_SEED, bfCards, { prior: bfCards, closed: waveSeedCardSettled });
   return cur && cur.wave ? String(cur.wave) : null;
 }
 function ingestOwner(req) {
