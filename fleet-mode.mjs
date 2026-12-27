@@ -37,13 +37,26 @@ export function lightsOnCard(card) {
   return /\blights-on\b/i.test(cardText(card));
 }
 
+/**
+ * Assigned work (#187): a packet R line, a missed-assignment recovery line, or a card whose packet names a
+ * RACI R or next owner. lights-on suppresses unassigned chatter, not work a seat was assigned.
+ */
+export function assignedWork(card) {
+  if (!card || typeof card !== 'object') return false;
+  if (/^nudge:missed:/.test(String(card.id || ''))) return true;
+  if (/^packet\s*r$/i.test(String(card.reason || '').trim())) return true;
+  const packet = card.packet && typeof card.packet === 'object' ? card.packet : {};
+  if (/(?:^|[\s,;])R\s*[=:]\s*[A-Za-z]/i.test(String(packet.raci || ''))) return true;
+  return !!String(packet['next owner'] || packet.next_owner || '').trim();
+}
+
 /** scheduled and P1 pass in every mode. lights-on also allows a lights-on card. dark allows nothing else. */
 export function wakeAllowed(mode, card, opts = {}) {
   if (opts && opts.scheduled) return true;
   if (priorityWake(card)) return true;
   const current = normalizeFleetMode(mode) || 'lights-on';
   if (current === 'full') return true;
-  if (current === 'lights-on') return lightsOnCard(card);
+  if (current === 'lights-on') return lightsOnCard(card) || assignedWork(card);
   return false;
 }
 

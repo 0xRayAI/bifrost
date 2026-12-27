@@ -19,8 +19,8 @@ import { seatPresence, presentSeat, foldSeatTouch, fleetConfigOf, configuredRost
 import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateItem, workEventToItem, cardNoNudge, workItemNewer } from './source.mjs';
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
-import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize } from './wave-schedule.mjs';
-import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
+import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, passPulsar, recoverPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -1037,17 +1037,21 @@ function saveDynamicWaves() {
     fs.renameSync(tmp, DYNAMIC_WAVES_FILE());
   } catch (e) { console.log('waves: dynamic save failed ' + ((e && e.code) || 'write')); }
 }
-function currentBoardWave() {
+function currentBoardWaveDetail() {
   const opts = {
     prior: bfCards, closed: waveSeedCardSettled, tripped: trippedCards(wakeState),
     k: dynamicWaveSize(process.env), env: process.env,
   };
   const seeded = nextWave(WAVE_SEED, bfCards, { prior: bfCards, closed: waveSeedCardSettled });
-  if (seeded && seeded.wave) return String(seeded.wave);
+  if (seeded && seeded.wave) return { wave: String(seeded.wave), cards: Array.isArray(seeded.cards) ? seeded.cards.map(String) : [] };
   const out = replenishWaves(WAVE_SEED, bfCards, dynamicWaves, opts);
   dynamicWaves = out.dynamic;
   if (out.changed) saveDynamicWaves();
-  return out.wave && out.wave.wave ? String(out.wave.wave) : null;
+  if (!(out.wave && out.wave.wave)) return { wave: null, cards: [] };
+  return { wave: String(out.wave.wave), cards: Array.isArray(out.wave.cards) ? out.wave.cards.map(String) : [] };
+}
+function currentBoardWave() {
+  return currentBoardWaveDetail().wave;
 }
 // Pulsar bridge: the board wave moving past the held wave (awaitingConfer) and a holder rotation are board events.
 // Each edge writes ONE inbox line with a deterministic id and offers it to the existing SEAT_WEBHOOKS wake path
@@ -1077,8 +1081,42 @@ function postPulsarLine(seat, id, kind, title, reason) {
   noteWake(seat, line);
   return true;
 }
+// Responsible seat of the current wave: packet RACI R, then packet next owner, of the wave's cards still on the board.
+function waveResponsibleSeat(keys) {
+  for (const key of Array.isArray(keys) ? keys : []) {
+    const want = String(key || '').toLowerCase();
+    const card = bfCards.find(c => c && (String(c.key || '').toLowerCase() === want || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
+    if (!card || card.state === 'closed') continue;
+    const seat = assignedSeatOf(card);
+    if (seat) return seat;
+  }
+  return '';
+}
+// Packet RACI R, else packet next owner, when it names a fleet seat. The card owner (often arch1) is not an assignment.
+function assignedSeatOf(card) {
+  const packet = card && card.packet && typeof card.packet === 'object' ? card.packet : {};
+  const m = /(?:^|[\s,;])R\s*[=:]\s*([^\s,;]+)/i.exec(String(packet.raci || ''));
+  const r = m ? seatIdOf(m[1]) : '';
+  const seat = (r && r !== 'lead' ? r : '') || seatIdOf(packet['next owner'] || packet.next_owner || '');
+  return seat && seat !== 'lead' && SEAT_IDS.includes(seat) && seatInbox[seat] ? seat : '';
+}
 function syncPulsarBridge(now = Date.now()) {
-  const wave = currentBoardWave();
+  const detail = currentBoardWaveDetail();
+  const wave = detail.wave;
+  // #187: a wave with actionable work and nobody holding the pulsar gets a holder here, on the same tick the
+  // bridge already runs on (evalNudges, card reconciliation, GET /pulsar, pulsar POSTs). Clean IDLE (no wave) assigns nobody.
+  if (wave && !pulsarState.holder) {
+    try {
+      const rec = recoverPulsar(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards) });
+      if (rec.changed) {
+        pulsarState = rec.state;
+        try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
+        console.log('pulsar: recovered empty holder -> ' + rec.picked + ' for ' + wave);
+      }
+    } catch (e) { console.log('pulsar: recover failed ' + ((e && e.message) || 'error')); }
+  }
+  // Missed-assignment recovery rides the same bridge tick (GET /pulsar, reconciliation, evalNudges).
+  try { recoverMissedAssignments(now); } catch (e) { console.log('nudge: missed assignment failed ' + ((e && e.message) || 'error')); }
   const view = viewPulsar(pulsarState, { now, currentWave: wave });
   const review = pulsarReviewSeat();
   const holder = view.holder;
@@ -2419,6 +2457,55 @@ function setCards(wb) {
 // A future start_after parks the card (no nudge, and it is not an open card for the tripwire). At that time one
 // inbox line wakes the owning seat. The command override wins over the collector field. Both the date and the
 // woke mark live in start-after.json, so a restart does not lose the date or send the wake twice.
+// Packet RACI R as a fleet seat ('' when absent or not a seat).
+function raciResponsibleSeat(c) {
+  const packet = c && c.packet && typeof c.packet === 'object' ? c.packet : {};
+  const m = /(?:^|[\s,;])R\s*[=:]\s*([^\s,;]+)/i.exec(String(packet.raci || ''));
+  const r = m ? seatIdOf(m[1]) : '';
+  return r && r !== 'lead' && SEAT_IDS.includes(r) ? r : '';
+}
+// Missed-assignment recovery (#187), on the existing evalNudges path. An actionable live card assigned to a seat
+// (packet RACI R, else packet next owner) whose seat inbox holds NO line for that card never reached its owner:
+// the initial packet R route was dropped or never filed. After MISSED_ASSIGN_MS, file ONE board line
+// nudge:missed:<repo>#<n>:<seat> on that seat and offer it to the existing SEAT_WEBHOOKS wake path (gateLine still
+// applies HOLD-free checks, the bounce breaker, and the daily cap). Bounded: the deterministic id is written once,
+// and an existing line for the card on that seat (open or acked) means the assignment was delivered.
+const MISSED_ASSIGN_S = Number(process.env.BIFROST_MISSED_ASSIGN_S);
+const MISSED_ASSIGN_MS = (process.env.BIFROST_MISSED_ASSIGN_S != null && process.env.BIFROST_MISSED_ASSIGN_S !== '' && Number.isFinite(MISSED_ASSIGN_S) ? Math.max(0, MISSED_ASSIGN_S) : 300) * 1000;
+function seatHasCardLine(seat, card) {
+  const repo = String(card.repo || '').toLowerCase();
+  const number = Number(card.number);
+  return (seatInbox[seat] || []).some(l => l && String(l.repo || '').toLowerCase() === repo && Number(l.number) === number);
+}
+function recoverMissedAssignments(now = Date.now()) {
+  let changed = false;
+  const tripped = trippedCards(wakeState);
+  for (const c of bfCards) {
+    if (!c || isPlanCard(c) || c.pinned || c.waiting || c.state !== 'live') continue;
+    if (cardNoNudge(c) || itemClosed(c.repo, c.number)) continue;
+    if (!c.repo || !Number.isInteger(Number(c.number)) || Number(c.number) < 1) continue;
+    if (backlogSkipReason(c, { closed: waveSeedCardSettled, tripped }) !== '') continue;
+    const seat = assignedSeatOf(c);
+    if (!seat || !seatInbox[seat]) continue;
+    const since = Number(c.last_beat_t) || 0;
+    if (!since || now - since < MISSED_ASSIGN_MS) continue;
+    if (seatHasCardLine(seat, c)) continue;
+    const key = String(c.repo).toLowerCase() + '#' + Number(c.number);
+    const id = 'nudge:missed:' + key + ':' + seat;
+    if (findInboxLine(id)) continue;
+    const line = {
+      id, t_ct: ctStamp(now), seat, to: seat, type: 'issue_open',
+      repo: String(c.repo), number: Number(c.number), title: String(c.title || '').slice(0, 120),
+      url: String(c.url || '').slice(0, 300), reason: 'packet R', ask: true,
+    };
+    seatInbox[seat].push(line);
+    saveSeatInbox(seat);
+    noteWake(seat, line);
+    console.log('nudge: missed assignment ' + key + ' -> ' + seat);
+    changed = true;
+  }
+  return changed;
+}
 function owningSeat(c) {
   return seatIdOf(c.nudge_to) || seatIdOf((c.packet || {})['next owner']) || seatIdOf(c.owner);
 }
@@ -2650,9 +2737,11 @@ function evalNudges(now = Date.now()) {
       title: String(c.title || '').slice(0, 120), url: String(c.url || '').slice(0, 300), stage: c.stage || '', level: lvl, seat, via, beat_t: c.last_beat_t }); changed = true;
       deliverNudge(nudges[nudges.length - 1]); };
     const to = seatIdOf(c.nudge_to), nx = to || seatIdOf((c.packet || {})['next owner']);
-    const named = nx || seatIdOf(c.owner) || cosSeat();
+    // #187: packet RACI R is the seat that does the work; it outranks the card owner (often arch1) for nudges.
+    const rr = nx ? '' : raciResponsibleSeat(c);
+    const named = nx || rr || seatIdOf(c.owner) || cosSeat();
     const tgt = liveSeat(named, now) || named;
-    const via = tgt !== named ? 'escalated' : to ? (c.nudge_via || 'retest owner') : nx ? 'next owner' : 'card owner';
+    const via = tgt !== named ? 'escalated' : to ? (c.nudge_via || 'retest owner') : nx ? 'next owner' : rr ? 'packet R' : 'card owner';
     if (headHandled(tgt, c)) {
       for (const n of nudges) {
         if (n.closed_at || n.card !== c.key || n.beat_t !== c.last_beat_t) continue;
@@ -2684,6 +2773,7 @@ function evalNudges(now = Date.now()) {
       }
     }
   }
+  if (recoverMissedAssignments(now)) changed = true;
   try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
   if (nudgeLines(now)) changed = true;
   if (nudgeSeats(now)) changed = true;
@@ -4972,7 +5062,8 @@ async function handle(req, res) {
   if (p === '/pulsar' && (m === 'GET' || m === 'HEAD')) {
     settleLockouts(pulsarState, Date.now());
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
-    return json(req, res, 200, viewPulsar(pulsarState, { now: Date.now(), currentWave: currentBoardWave() }));
+    const detail = currentBoardWaveDetail();
+    return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave }), cards: detail.cards });
   }
   if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });

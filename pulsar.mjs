@@ -168,6 +168,29 @@ export function viewPulsar(state, { now = Date.now(), currentWave = null } = {})
   };
 }
 
+/**
+ * Empty-pulsar recovery (#187): a confer recorded while the board had no wave leaves holder null
+ * (picked null). When a wave exists later, nobody assigns a holder and the loop never restarts.
+ * Assign the preferred seat (the responsible seat of the current wave) when it is not locked out,
+ * else the next eligible seat on the table. No wave (clean IDLE) or an existing holder: unchanged.
+ */
+export function recoverPulsar(state, { now = Date.now(), currentWave = null, prefer = '' } = {}) {
+  const next = clone(state);
+  settleLockouts(next, now);
+  if (next.holder || !currentWave) return { changed: false, state: next, picked: null };
+  const want = String(prefer || '').trim().toLowerCase();
+  let picked = null;
+  if (want && /^[a-z0-9][a-z0-9-]{0,39}$/.test(want)) {
+    const row = next.table[want];
+    if (!row || !isLocked(row, now)) picked = want;
+  }
+  if (!picked) picked = pickNext(next, { now });
+  if (!picked) return { changed: false, state: next, picked: null };
+  give(next, picked, currentWave, now);
+  note(next, { kind: 'recover', seat: picked, wave: String(currentWave), preferred: !!(want && picked === want), at: iso(now) });
+  return { changed: true, state: next, picked };
+}
+
 export function passPulsar(state, { seat, wave, now = Date.now(), by = '' } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
