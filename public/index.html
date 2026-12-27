@@ -720,6 +720,18 @@ footer a { color: var(--foot); }
   <footer id="siteFoot"></footer>
 </main>
 <script>window.LIVE_FEED_URL = '/live-events.json';</script>
+<script>
+(function () {
+  function loadPulsar() {
+    fetch('/pulsar', { headers: { Accept: 'application/json' } }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+      window.PULSAR_HOLDER = d && d.holder ? d.holder.seat : '';
+      window.PULSAR_ACTIVE = !!(d && d.holder);
+    }).catch(function () {});
+  }
+  loadPulsar();
+  setInterval(loadPulsar, 15000);
+})();
+</script>
 <script src="live.js"></script>
 <script src="live-config.js"></script>
 <script src="fleet.js"></script>
@@ -1502,7 +1514,11 @@ footer a { color: var(--foot); }
     roundRect(lx - w / 2, top, w, h, 6); ctx.fill(); ctx.stroke();
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
     ctx.fillStyle = rgb(c); ctx.font = 'bold ' + 14 * fs + 'px system-ui, sans-serif'; ctx.fillText(title, lx, top + 2 * fs);
-    ctx.fillStyle = cssVar('--label-sub'); ctx.font = 11 * fs + 'px "Inter", system-ui, sans-serif'; ctx.fillText(sub, lx, top + (title ? 17 : 3) * fs);
+    ctx.fillStyle = cssVar('--label-sub'); ctx.font = 11 * fs + 'px "Inter", system-ui, sans-serif'; ctx.fillText(sub, lx, top + (title ? 17 : 3) * fs);    if (window.PULSAR_HOLDER && String(window.PULSAR_HOLDER).toLowerCase() === String(key).toLowerCase()) {
+      ctx.font = '16px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      ctx.fillText(String.fromCodePoint(0x1F52B), x + r + 2, y - r + 6);
+    }
   }
 
   function statIdOf(e) {
