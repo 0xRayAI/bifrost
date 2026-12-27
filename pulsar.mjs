@@ -339,7 +339,7 @@ export function onboardPulsarSeats(state, seats = PULSAR_WORKING_SEATS) {
  * moves to the wave's responsible seat once that seat is known, on the same wave or on the wave that replaced it.
  * A hold taken by pass, confer, hammer, or a preferred recovery is left alone. A locked responsible seat is not given it.
  */
-export function routeFallbackHold(state, { now = Date.now(), currentWave = null, prefer = '' } = {}) {
+export function routeFallbackHold(state, { now = Date.now(), currentWave = null, prefer = '', owners = null } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   const want = String(prefer || '').trim().toLowerCase();
@@ -351,6 +351,10 @@ export function routeFallbackHold(state, { now = Date.now(), currentWave = null,
     if (!h || typeof h !== 'object') continue;
     if (h.kind === 'onboard') continue;
     if (h.kind === 'recover' && h.seat === next.holder.seat && String(h.wave) === String(next.holder.wave)) fallback = h.preferred === false;
+    // #198: a confer pick by score that owns none of the wave's cards (owners = the cards' R seats) is routed too.
+    else if (h.kind === 'confer' && h.picked === next.holder.seat && Array.isArray(owners) && owners.length) {
+      fallback = !owners.map((s) => String(s || '').trim().toLowerCase()).includes(next.holder.seat);
+    }
     else if (h.kind === 'route' && h.seat === next.holder.seat && String(h.wave) === String(next.holder.wave)) fallback = false;
     break;
   }

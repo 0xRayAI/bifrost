@@ -889,7 +889,23 @@ export function backlogSkipReason(card, opts = {}) {
   const key = keyOfCard(card);
   if (tripped && key && (typeof tripped.has === 'function' ? tripped.has(key) : Array.isArray(tripped) && tripped.includes(key))) return 'needs_human';
   if (deferredBacklog(card, opts)) return 'deferred';
+  if (handoffPending(card)) return 'handoff';
   return '';
+}
+
+/**
+ * #198: an open issue whose delivering seat posted the deliverable and handed off by comment packet
+ * (collector comment_handoff_t), where the new R has not replied since, is not wave work for this fleet:
+ * it neither keeps a dynamic wave live nor is picked into a new one. The issue stays open and its
+ * assignment and stall nudges are unchanged (server.mjs recoverMissedAssignments allows 'handoff').
+ * Once the new R replies (r_reply at or after the handoff) the card is wave work again.
+ */
+export function handoffPending(card) {
+  if (!card || typeof card !== 'object' || card.kind === 'pr' || card.head) return false;
+  const handoffT = Number(card.comment_handoff_t) || 0;
+  if (!handoffT) return false;
+  const reply = card.r_reply && typeof card.r_reply === 'object' ? Number(card.r_reply.t) || 0 : 0;
+  return !(reply && reply >= handoffT);
 }
 
 // #189: an issue marked deferred backlog ("Priority: backlog, after v5") is not actionable wave work.

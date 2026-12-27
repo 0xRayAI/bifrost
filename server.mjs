@@ -1094,6 +1094,18 @@ function waveResponsibleSeat(keys) {
   }
   return '';
 }
+// #198: every responsible seat of the wave's open cards (a confer pick owning none of them is routed).
+function waveOwnerSeats(keys) {
+  const out = [];
+  for (const key of Array.isArray(keys) ? keys : []) {
+    const want = String(key || '').toLowerCase();
+    const card = bfCards.find(c => c && (String(c.key || '').toLowerCase() === want || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
+    if (!card || card.state === 'closed') continue;
+    const seat = assignedSeatOf(card);
+    if (seat && !out.includes(seat)) out.push(seat);
+  }
+  return out;
+}
 // Packet RACI R, else packet next owner, when it names a fleet seat. The card owner (often arch1) is not an assignment.
 function assignedSeatOf(card) {
   const packet = card && card.packet && typeof card.packet === 'object' ? card.packet : {};
@@ -1131,7 +1143,7 @@ function syncPulsarBridge(now = Date.now()) {
   // responsible seat once the wave has one, e.g. after a deferred-backlog wave takes its actionable cards.
   if (wave && pulsarState.holder) {
     try {
-      const routed = routeFallbackHold(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards) });
+      const routed = routeFallbackHold(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards), owners: waveOwnerSeats(detail.cards) });
       if (routed.changed) {
         pulsarState = routed.state;
         try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
@@ -2608,6 +2620,13 @@ function issueReply(c, now = Date.now()) {
   if (newerInboxAsk(c, seat, t)) return null;
   return { seat, t };
 }
+// #198: the responsible seat's recorded reply with no newer ask (collector or board) since it; no TTL.
+function replyStands(c, seat) {
+  if (!c || c.kind !== 'issue' || !c.r_reply || typeof c.r_reply !== 'object') return false;
+  const t = Number(c.r_reply.t) || 0;
+  if (!seat || !t || canonSeat(c.r_reply.seat) !== seat) return false;
+  return renewedIssueAsk(c, seat) <= t;
+}
 function renewedIssueAsk(c, seat) {
   if (!c || c.kind !== 'issue') return 0;
   let t = Number(c.r_ask_t) || 0;
@@ -2653,6 +2672,9 @@ function retryMissedAssignment(c, seat, key, now) {
   const lastAt = Date.parse(last.t_ct || '') || 0;
   if (now - lastAt < MISSED_RETRY_MS) return false;
   if (issueReply(c, now)) return false;
+  // #198: the R's recorded reply answers the assignment even after REPLY_TTL_MS (which only re-opens stall
+  // nudges and reroutes, #196) while no newer ask exists.
+  if (replyStands(c, seat)) return false;
   const renewed = renewedIssueAsk(c, seat);
   // The newer ask itself is not progress on that ask; only activity after it is.
   if (cardProgressSince(c, renewed > lastAt ? renewed + 1 : lastAt)) return false;
@@ -2679,10 +2701,12 @@ function recoverMissedAssignments(now = Date.now()) {
     if (!c || isPlanCard(c) || c.pinned || c.waiting || c.state !== 'live') continue;
     if (cardNoNudge(c) || itemClosed(c.repo, c.number)) continue;
     if (!c.repo || !Number.isInteger(Number(c.number)) || Number(c.number) < 1) continue;
-    if (backlogSkipReason(c, { closed: waveSeedCardSettled, tripped, deferred: deferredCards }) !== '') continue;
+    // #198: 'handoff' (delivered comment-packet handoff) only frees the wave; the new R still gets its assignment nudge.
+    const skip = backlogSkipReason(c, { closed: waveSeedCardSettled, tripped, deferred: deferredCards });
+    if (skip !== '' && skip !== 'handoff') continue;
     const seat = assignedSeatOf(c);
     if (!seat || !seatInbox[seat]) continue;
-    if (issueReply(c)) continue;   // #193: R already replied; wait for a reassignment or a newer ask
+    if (issueReply(c) || replyStands(c, seat)) continue;   // #193/#198: R already replied; wait for a reassignment or a newer ask
     const since = Number(c.last_beat_t) || 0;
     if (!since || now - since < MISSED_ASSIGN_MS) continue;
     const key = String(c.repo).toLowerCase() + '#' + Number(c.number);
