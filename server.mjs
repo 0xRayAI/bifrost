@@ -19,13 +19,13 @@ import { seatPresence, presentSeat, foldSeatTouch, fleetConfigOf, configuredRost
 import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateItem, workEventToItem, cardNoNudge, workItemNewer } from './source.mjs';
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
-import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource } from './wave-schedule.mjs';
+import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize } from './wave-schedule.mjs';
 import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
 import { configureWorkTrack, acceptCursorWebhook, appendWake, applyCloudOwners, boardCloudAgents, canonSeatToken, cloudIdsAlias, cloudTurnId, deriveTrackFromDir, displaySeat, isPacket, loadSeatAgentMap, openCloudTurns, readJsonl, readWakeRows, safePrUrl, seatForAgentId, stampCloudMesh, stampCriticCloud, stampWorkCards, activityKeepsNudge, mentionedCard, toToken } from './worktrack.mjs';
-import { wakeConfig, createWakeState, classifyBatch, gateLine, recordFlush, releaseDue, releaseForTurn, publicStats, fullStats, restoreWakeBook, viewLine, defaultIssueSeat, actorSeat, isStationWake, dumpBreaker, restoreBreaker, loadWoken, dumpWoken, nextLineNudge, releaseWaking, escalateTarget, pickLiveSeat, wakeUnreachable, wakeProbeDue } from './wake-gate.mjs';
+import { wakeConfig, createWakeState, classifyBatch, gateLine, recordFlush, releaseDue, releaseForTurn, publicStats, fullStats, restoreWakeBook, viewLine, defaultIssueSeat, actorSeat, isStationWake, dumpBreaker, restoreBreaker, trippedCards, loadWoken, dumpWoken, nextLineNudge, releaseWaking, escalateTarget, pickLiveSeat, wakeUnreachable, wakeProbeDue } from './wake-gate.mjs';
 import { readWakeFilter, allowWake, owedSeat, commitWake, readyPacket, greenSeen, rememberGreen, dumpGreenHeads, restoreGreenHeads, lineClosed, createCriticHeads } from './wake-filter.mjs';
 import { appendDoorbell, criticHeads, loadChatDoorbells, postSeatMessage, seatMessage } from './chat-doorbell.mjs';
 const COLLECTOR_DIR_EARLY = () => path.join(path.dirname(fileURLToPath(import.meta.url)), 'collector');
@@ -698,19 +698,24 @@ function wakeCfg() {
   return cfg;
 }
 // The breaker tripped on repo#n: one needs_human line to the coordinator, one per rolling hour.
-function flagBreaker(line, now) {
+function flagBreaker(line, now, bounce = false) {
   try {
     const repo = String(line && line.repo || '');
     const number = Number(line && line.number);
     if (!repo || !Number.isInteger(number) || number < 1) return;
     const seat = cosSeat();
-    const out = {
+    const out = bounce ? {
+      id: `breaker:bounce:${repo}#${number}:${now}`.slice(0, 300), t_ct: ctStamp(now), seat,
+      type: 'needs_human', kind: 'needs_human', to: 'human', repo, number,
+      title: `critic_fail bounce cap on #${number}: parked needs_human`.slice(0, 120),
+      url: String(line.url || '').slice(0, 300),
+      reason: 'breaker: critic_fail bounce cap reached, card parked needs_human until a person or a merge resets it',
+    } : {
       id: `breaker:${repo}#${number}:${Math.floor(now / 3600000)}`.slice(0, 300), t_ct: ctStamp(now), seat,
       type: 'needs_human', kind: 'needs_human', to: 'human', repo, number,
       title: `seat comment loop on #${number}: wakes paused`.slice(0, 120),
       url: String(line.url || '').slice(0, 300),
-      reason: 'breaker: over 3 seat comments in an hour, wakes paused',
-    };
+      reason: 'breaker: over 3 seat comments in an hour, wakes paused',};
     console.log(`wake: breaker ${repo}#${number}`);
     postSeatLines({ lines: [out] }, null);
   } catch { /* the skip is already recorded */ }
@@ -742,7 +747,7 @@ function offerLines(lines) {
     const d = gateLine({ seat, line: w.line }, wakeState, now, cfg);
     if (d.op === 'skip') {
       recordSkip(seat, d.line, d.reason);
-      if (d.needsHuman) flagBreaker(d.line, now);
+      if (d.needsHuman) flagBreaker(d.line, now, !!d.bounce);
       continue;
     }
     commitWake(wakeState, seat, w.line, now);
@@ -780,7 +785,7 @@ function armWake(seat) {
 function pumpHold(now = Date.now()) {
   const cfg = wakeCfg();
   const { due, skips } = releaseDue(wakeState, now, cfg);
-  for (const s of skips) { recordSkip(s.seat, s.line, s.reason); if (s.needsHuman) flagBreaker(s.line, now); }
+  for (const s of skips) { recordSkip(s.seat, s.line, s.reason); if (s.needsHuman) flagBreaker(s.line, now, !!s.bounce); }
   for (const d of due) enqueuePending(d.seat, d.line);
   let next = 0;
   for (const item of wakeState.hold) if (!next || item.until < next) next = item.until;
@@ -1015,9 +1020,34 @@ function waveSeedCardSettled(card) {
   const state = ref && githubCardState(ref.key);
   return !!(state && state.closed);
 }
+// Synthesized waves W_{n+1} (after the seed is used up) persist beside the other live state.
+const DYNAMIC_WAVES_FILE = () => path.join(STATE_DIR, 'dynamic-waves.json');
+let dynamicWaves = [];
+function loadDynamicWaves() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DYNAMIC_WAVES_FILE(), 'utf8'));
+    dynamicWaves = Array.isArray(raw && raw.waves) ? raw.waves : [];
+  } catch { dynamicWaves = []; }
+}
+function saveDynamicWaves() {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const tmp = DYNAMIC_WAVES_FILE() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ waves: dynamicWaves }, null, 2) + '\n');
+    fs.renameSync(tmp, DYNAMIC_WAVES_FILE());
+  } catch (e) { console.log('waves: dynamic save failed ' + ((e && e.code) || 'write')); }
+}
 function currentBoardWave() {
-  const cur = nextWave(WAVE_SEED, bfCards, { prior: bfCards, closed: waveSeedCardSettled });
-  return cur && cur.wave ? String(cur.wave) : null;
+  const opts = {
+    prior: bfCards, closed: waveSeedCardSettled, tripped: trippedCards(wakeState),
+    k: dynamicWaveSize(process.env), env: process.env,
+  };
+  const seeded = nextWave(WAVE_SEED, bfCards, { prior: bfCards, closed: waveSeedCardSettled });
+  if (seeded && seeded.wave) return String(seeded.wave);
+  const out = replenishWaves(WAVE_SEED, bfCards, dynamicWaves, opts);
+  dynamicWaves = out.dynamic;
+  if (out.changed) saveDynamicWaves();
+  return out.wave && out.wave.wave ? String(out.wave.wave) : null;
 }
 // Pulsar bridge: the board wave moving past the held wave (awaitingConfer) and a holder rotation are board events.
 // Each edge writes ONE inbox line with a deterministic id and offers it to the existing SEAT_WEBHOOKS wake path
@@ -2170,11 +2200,17 @@ function cardIsClosed(card) {
   if (!card.repo || !Number.isInteger(number)) return false;
   return itemClosed(card.repo, number);
 }
+function rememberDynamic(scheduled) {
+  if (!scheduled || !Array.isArray(scheduled.dynamic)) return;
+  const before = JSON.stringify(dynamicWaves);
+  dynamicWaves = scheduled.dynamic;
+  if (JSON.stringify(dynamicWaves) !== before) saveDynamicWaves();
+}
 function waveBoard(cards, now = Date.now()) {
   const coord = cosSeat();
   return scheduleWaves(retainSeedCards(cards, bfCards, seedHold, cardIsClosed), WAVE_SEED, {
     coord, now, prior: bfCards, weeklyBurn: weeklyBurnFraction(), window: WAVE_SEED.window,
-    closed: cardIsClosed,
+    closed: cardIsClosed, dynamic: dynamicWaves, tripped: trippedCards(wakeState), env: process.env,
   });
 }
 function notePonder(card) {
@@ -2269,6 +2305,7 @@ function publishBoard(updatedCt, settled) {
   archiveFinals(settled, stamp);
   const merged = mergeCards(waveCards, sourceCardsFrom(itemsFromWork(), { seats: SEAT_IDS }));
   const scheduled = waveBoard(merged);
+  rememberDynamic(scheduled);
   const events = githubEvents();
   scheduled.cards = reconcileBoardCards(restoreHandoffFace(attachPacketCards(scheduled.cards, events), events).map(applyBrief), stamp);
   const sig = JSON.stringify(scheduled.cards);
@@ -3131,6 +3168,7 @@ function nudgeCoversOpen() {
 }
 function clockPicture(now = Date.now()) {
   const wave = waveBoard(bfCards, now);
+  rememberDynamic(wave);
   return {
     openCards: liveWorkCount(bfCards), scheduled: scheduledCards(now), openSeats: stallOpenSeats(now),
     coord: cosSeat(), planDue: !!wave.planDue, burnQuiet: burnQuiet(weeklyBurnFraction()), nudgeCovered: nudgeCoversOpen(),
@@ -3189,6 +3227,7 @@ function governorRun(now = Date.now()) {
   if (flushHeld()) { seq++; fullDirty = true; }
   if (evalNudges(now)) { seq++; fullDirty = true; }
   const scheduled = waveBoard(bfCards, now);
+  rememberDynamic(scheduled);
   const reconciled = reconcileBoardCards(scheduled.cards);
   if (reconciled !== scheduled.cards) { scheduled.cards = reconciled; scheduled.changed = true; }
   if (scheduled.changed) {
@@ -4499,6 +4538,7 @@ function loadPersistedWakes() {   // last non-skipped wake per seat survives a r
   } catch { /* no skip file yet */ }
   restoreWakeBook(wakeState, rows.filter(row => row && row.outcome !== 'skipped'), skipRows, Date.now(), wakeConfig(process.env).statMs);
   loadWakeBreaker();
+  loadDynamicWaves();
 }
 header = mergedHeader(); fullDirty = true;
 function clearSeatWork(f, seat) {

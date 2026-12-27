@@ -233,7 +233,10 @@ export function rankedBacklog(seed, cards, opts = {}) {
 }
 
 export function nextWave(seed, cards, opts = {}) {
-  return rankedBacklog(seed, cards, opts)[0] || null;
+  const seeded = rankedBacklog(seed, cards, opts)[0] || null;
+  // opts.dynamic (the persisted synthesized waves) turns on replenishment once the seed is used up.
+  if (seeded || !Array.isArray(opts.dynamic)) return seeded;
+  return replenishWaves(seed, cards, opts.dynamic, opts).wave;
 }
 
 function realWaveClosed(seed, cards, opts = {}) {
@@ -721,7 +724,12 @@ export function scheduleWaves(incoming, seed, opts = {}) {
   const nudgeMs = opts.nudgeMs > 0 ? opts.nudgeMs : 60 * 60000;
   const expireMs = opts.expireMs > 0 ? opts.expireMs : PLAN_EXPIRE_MS;
   const quiet = burnQuiet(opts.weeklyBurn);
-  const statusOpts = { prior: opts.prior, closed: opts.closed };
+  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped };
+  let replenished = null;
+  if (Array.isArray(opts.dynamic)) {
+    replenished = replenishWaves(seed, incoming, opts.dynamic, { ...statusOpts, k: opts.k, env: opts.env, now });
+    statusOpts.dynamic = replenished.dynamic;
+  }
   const list = oneWave(
     retainSeedCards(incoming, opts.prior, [], opts.closed).filter((card) => {
       if (!isPlanCard(card) || !cardClosed(card)) return true;
@@ -783,7 +791,14 @@ export function scheduleWaves(incoming, seed, opts = {}) {
     cardKey(card), card.flag || '', card.title, card.state, card.owner,
     card.last_beat_t || 0, card.due_at || '', ((card.backlog || []).map((item) => item.wave)).join(','),
   ]));
-  return { cards, planDue, changed: stamp(cards) !== stamp(incoming) };
+  const out = { cards, planDue, changed: stamp(cards) !== stamp(incoming) };
+  if (replenished) {
+    out.dynamic = replenished.dynamic;
+    out.wave = replenished.wave;
+    out.idle = replenished.idle;
+    if (replenished.changed) out.changed = true;
+  }
+  return out;
 }
 
 /**
@@ -817,3 +832,168 @@ export function resolveWaveSeed(appDir, env = {}, exists = () => false) {
   if (exists(house)) return house;
   return path.join(appDir, 'bifrost-waves.json');
 }
+
+// Dynamic wave replenishment. Once every seeded wave has settled, the next wave W_{n+1} is
+// synthesized from up to K highest-priority open, actionable, unblocked backlog cards. The
+// synthesized wave is kept (the caller persists it) until its cards settle, so the board wave
+// stays stable while the wave runs. With no eligible card the board is clean IDLE (wave null).
+
+export const DEFAULT_DYNAMIC_WAVE_K = 2;
+
+export function dynamicWaveSize(env = {}, opts = {}) {
+  const raw = opts.k != null ? opts.k : env.BIFROST_DYNAMIC_WAVE_K;
+  if (raw == null || String(raw).trim() === '') return DEFAULT_DYNAMIC_WAVE_K;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? Math.min(n, 20) : DEFAULT_DYNAMIC_WAVE_K;
+}
+
+export function waveNumber(id) {
+  const m = /^W(\d+)$/i.exec(String(id || '').trim());
+  return m ? Number(m[1]) : null;
+}
+
+const GATED_LABEL = /^(on-hold|hold|dist[ -]?hold|owner[ -]?gated|owner[ -]?gate|needs[ -]?owner|needs[ -]?human|blocked|parked|waiting|icebox)$/i;
+const GATED_TEXT = /\b(dist hold|hold|owner[- ]gated|needs[-_ ]human)\b/i;
+
+function labelList(card) {
+  const out = [];
+  for (const field of [card && card.labels, card && card.flags]) {
+    if (Array.isArray(field)) for (const item of field) out.push(typeof item === 'string' ? item : String(item && item.name || ''));
+  }
+  return out.map((s) => s.trim()).filter(Boolean);
+}
+
+function keyOfCard(card) {
+  const key = cardKey(card);
+  if (key) return key;
+  if (card && card.repo && card.number != null) return String(card.repo).toLowerCase() + '#' + Number(card.number);
+  return '';
+}
+
+/** Why a card is not actionable backlog, or '' when it is eligible. */
+export function backlogSkipReason(card, opts = {}) {
+  if (!card || typeof card !== 'object') return 'invalid';
+  if (isPlanCard(card) || isSyntheticCard(card)) return 'synthetic';
+  const number = Number(card.number);
+  if (!card.repo || !Number.isInteger(number) || number < 1) return 'synthetic';
+  if (String(card.kind || '') === 'source') return 'synthetic';
+  if (cardClosed(card)) return 'closed';
+  if (typeof opts.closed === 'function' && opts.closed(card)) return 'closed';
+  const state = String(card.state || '').toLowerCase();
+  if (state === 'held' || state === 'parked' || card.hold) return 'hold';
+  if (card.needs_human === true || card.blocked === true || card.waiting === true || card.owner_gated === true) return 'gated';
+  if (labelList(card).some((label) => GATED_LABEL.test(label))) return 'hold';
+  const text = String(card.title || '') + ' ' + String(card.hold && card.hold.reason || '');
+  if (GATED_TEXT.test(text)) return 'hold';
+  const tripped = opts.tripped;
+  const key = keyOfCard(card);
+  if (tripped && key && (typeof tripped.has === 'function' ? tripped.has(key) : Array.isArray(tripped) && tripped.includes(key))) return 'needs_human';
+  return '';
+}
+
+export function backlogEligible(card, opts = {}) {
+  return backlogSkipReason(card, opts) === '';
+}
+
+function priorityScore(card) {
+  const direct = Number(card && card.priority);
+  if (card && card.priority != null && card.priority !== '' && Number.isFinite(direct)) return direct;
+  for (const label of labelList(card)) {
+    const m = /^(?:p|priority[:\s-]?)(\d+)$/i.exec(label);
+    if (m) return Number(m[1]);
+  }
+  return 1000;
+}
+
+export function rankBacklogCards(cards, opts = {}) {
+  const seen = new Set();
+  const rows = [];
+  for (const card of Array.isArray(cards) ? cards : []) {
+    if (!backlogEligible(card, opts)) continue;
+    const key = keyOfCard(card);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    rows.push(card);
+  }
+  rows.sort((a, b) => {
+    const pa = priorityScore(a);
+    const pb = priorityScore(b);
+    if (pa !== pb) return pa - pb;
+    const ra = Number(a.raised_at) || 0;
+    const rb = Number(b.raised_at) || 0;
+    if (ra !== rb) return ra - rb;
+    return keyOfCard(a).localeCompare(keyOfCard(b));
+  });
+  return rows;
+}
+
+function normalizeDynamic(records) {
+  return (Array.isArray(records) ? records : [])
+    .filter((rec) => rec && typeof rec === 'object' && waveNumber(rec.id) != null)
+    .map((rec) => ({
+      id: 'W' + waveNumber(rec.id),
+      rank: waveNumber(rec.id),
+      title: String(rec.title || ''),
+      cards: (Array.isArray(rec.cards) ? rec.cards : []).map((c) => ({
+        key: keyOfCard(c), repo: String(c.repo || ''), number: Number(c.number), title: String(c.title || ''),
+      })).filter((c) => c.key),
+      settled: !!rec.settled,
+      synthesized_at: Number(rec.synthesized_at) || 0,
+    }));
+}
+
+/** An assigned card keeps its wave open while it is open and still actionable (not held, gated, or tripped). */
+function dynamicWaveLive(rec, cards, opts) {
+  for (const wanted of rec.cards) {
+    const found = findCard(wanted, cards);
+    if (!found) {
+      if (knownSettled(wanted, cards, opts)) continue;
+      return true;
+    }
+    if (cardClosed(found)) continue;
+    if (typeof opts.closed === 'function' && opts.closed(found)) continue;
+    if (backlogEligible(found, opts)) return true;
+  }
+  return false;
+}
+
+function viewOf(rec) {
+  return { rank: rec.rank, wave: rec.id, title: rec.title, cards: rec.cards.map((c) => c.key), dynamic: true };
+}
+
+/**
+ * Board wave after the seed: seeded wave while one is open, else the live synthesized wave,
+ * else a newly synthesized W_{n+1}, else null (IDLE).
+ * Returns { wave, idle, seeded, dynamic, changed }.
+ */
+export function replenishWaves(seed, cards, dynamic, opts = {}) {
+  const records = normalizeDynamic(dynamic);
+  const statusOpts = { prior: opts.prior, closed: opts.closed };
+  const seeded = rankedBacklog(seed, cards, statusOpts)[0] || null;
+  if (seeded) return { wave: seeded, idle: false, seeded: true, dynamic: records, changed: false };
+  let changed = false;
+  for (const rec of records) {
+    if (rec.settled) continue;
+    if (!dynamicWaveLive(rec, cards, opts)) { rec.settled = true; changed = true; }
+  }
+  const live = records.find((rec) => !rec.settled);
+  if (live) return { wave: viewOf(live), idle: false, seeded: false, dynamic: records, changed };
+  const k = dynamicWaveSize(opts.env || {}, opts);
+  const picked = rankBacklogCards(cards, opts).slice(0, k);
+  if (!picked.length) return { wave: null, idle: true, seeded: false, dynamic: records, changed };
+  let highest = 0;
+  for (const wave of seedWaves(seed)) highest = Math.max(highest, waveNumber(wave.id) || 0, Number(wave.rank) || 0);
+  for (const rec of records) highest = Math.max(highest, waveNumber(rec.id) || 0);
+  const n = highest + 1;
+  const rec = {
+    id: 'W' + n,
+    rank: n,
+    title: picked.map((c) => String(c.title || keyOfCard(c))).join('; ').slice(0, 120),
+    cards: picked.map((c) => ({ key: keyOfCard(c), repo: String(c.repo), number: Number(c.number), title: String(c.title || '').slice(0, 120) })),
+    settled: false,
+    synthesized_at: Number(opts.now) || Date.now(),
+  };
+  records.push(rec);
+  return { wave: viewOf(rec), idle: false, seeded: false, dynamic: records, changed: true };
+}
+
