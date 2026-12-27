@@ -255,17 +255,174 @@ def _next_owner_seat(value):
     return token if token in _CLAIM else None
 
 
+# ---- #193: trusted issue-comment packets and replies by the responsible seat ----
+_COMMENT_KINDS = ("issue_comment", "comment")
+
+
+def _norm_packet_seat(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    token = raw.split()[0].strip("`*.,;()").lstrip("@")
+    low = token.lower()
+    mapped = card_owner.mention_map().get(low.removesuffix("[bot]"))
+    return (mapped or low).lower()
+
+
+_OWNER_CACHE = {}
+
+
+def _configured_owner():
+    now = time.time()
+    if not _OWNER_CACHE or now - _OWNER_CACHE.get("at", 0) > 60:
+        _OWNER_CACHE.update(at=now, name=str(owner_name() or "").strip().lower())
+    return _OWNER_CACHE["name"]
+
+
+def _comment_author(e):
+    """(author, is_owner) for a comment by a fleet seat/bot or the owner; ('', False) for anyone else.
+    The GitHub actor decides when present, so a rewritten hop or a credit fallback never grants trust."""
+    import live_collect
+    actor = e.get("actor") or e.get("author")
+    if isinstance(actor, dict):
+        actor = actor.get("login")
+    if isinstance(actor, str) and actor.strip():
+        who = str(live_collect.node(actor) or "")
+        if who in ("Others", "GitHub", ""):
+            mapped = _login_seat(actor) or _login_seat(actor.lower() + "[bot]")
+            who = mapped
+    else:
+        who = str(e.get("from") or "")
+    low = who.strip().lower()
+    if not low or low in ("others", "github", "ci", "upstream"):
+        return "", False
+    owners = {"blaze", "lead"}
+    configured = _configured_owner()
+    if configured:
+        owners.add(configured)
+    if low in owners:
+        return low, True
+    if fleet_from(low):
+        return low, False
+    return "", False
+
+
+def _trusted_comment_packet(e):
+    """Strict packet fields of an issue comment written by a fleet seat/bot or the owner."""
+    meta = e.get("comment_meta")
+    if not isinstance(meta, dict) or not isinstance(meta.get("packet"), dict):
+        return {}
+    who, _ = _comment_author(e)
+    if not who:
+        return {}
+    return {f: live_packet.clean(v) for f, v in meta["packet"].items() if f in live_packet.FIELDS and v}
+
+
+def _event_packet(e, c):
+    if c.get("kind") == "issue" and e.get("kind") in _COMMENT_KINDS:
+        return _trusted_comment_packet(e)
+    return _packet_of(e)
+
+
+def _packet_r(pk):
+    return _norm_packet_seat(live_packet.raci_roles((pk or {}).get("raci")).get("R"))
+
+
+def _merge_comment_packet(current, pk):
+    """Latest fields win. A new R without its own next owner also becomes the next owner."""
+    old_r = _packet_r(current)
+    current.update(pk)
+    new_r = _packet_r(current)
+    if pk.get("raci") and not pk.get("next owner") and new_r and new_r != old_r:
+        current["next owner"] = new_r
+    return current
+
+
+def issue_reply_states(evs, sha_num=None):
+    """Per issue: the responsible seat's reply after its latest assignment or ask.
+    -> {key: {"reply": {seat, t, id} | None, "handoff_t": ms, "r": seat}}."""
+    sha_num = sha_num or {}
+    states = {}
+    ordered = sorted((e for e in evs if isinstance(e, dict)), key=_t)
+    for e in ordered:
+        kind = str(e.get("kind") or "")
+        if kind not in ("issue_open", "issue_comment", "comment", "issue_assigned", "issue_reopen"):
+            continue
+        key = _key(e, sha_num)
+        if not key:
+            continue
+        t = int(_t(e) * 1000)
+        if kind == "issue_open":
+            states[key] = {"packet": _packet_of(e), "reply": None, "handoff_t": 0, "start": t}
+            continue
+        st = states.get(key)
+        if st is None:
+            continue
+        if t < st["start"]:
+            continue
+        pk = st["packet"]
+        if kind in ("issue_assigned", "issue_reopen"):
+            if st["reply"]:
+                st["ask_t"] = t
+            st["reply"] = None
+            continue
+        who, is_owner = _comment_author(e)
+        if not who:
+            continue
+        meta = e.get("comment_meta") if isinstance(e.get("comment_meta"), dict) else {}
+        if meta.get("empty"):
+            continue
+        if is_owner:
+            signed = str(meta.get("signed") or "").lower()
+            if signed and fleet_from(signed):
+                who = signed
+        before_r = _packet_r(pk) or _norm_packet_seat(pk.get("next owner"))
+        before_next = _norm_packet_seat(pk.get("next owner"))
+        change = _trusted_comment_packet(e)
+        if change:
+            _merge_comment_packet(pk, change)
+        after_r = _packet_r(pk) or _norm_packet_seat(pk.get("next owner"))
+        after_next = _norm_packet_seat(pk.get("next owner"))
+        reassigned = bool(change) and (
+            after_r != before_r
+            or (bool(change.get("next owner")) and after_next != before_next and fleet_from(after_next) and after_next != after_r)
+        )
+        if reassigned:
+            if st["reply"]:
+                st["ask_t"] = t
+            st["reply"] = None
+            st["handoff_t"] = t
+            continue
+        if after_r and who == after_r:
+            st["reply"] = {"seat": after_r, "t": t, "id": str(e.get("id") or "")}
+            continue
+        # Another trusted seat or the owner asks again: a new packet, or a mention of the responsible seat.
+        mentioned = card_owner.mentioned_seats(e) if e.get("mentions") else []
+        if change or (after_r and after_r in mentioned):
+            if st["reply"]:
+                st["ask_t"] = t
+            st["reply"] = None
+    for st in states.values():
+        pk = st.pop("packet")
+        st.pop("start", None)
+        st["r"] = _packet_r(pk) or _norm_packet_seat(pk.get("next owner"))
+    return states
+
+
 def _refresh_packets(cards, evs, sha_num):
     """Later packet fields win. A next owner that is arch1, critic, mill, or blinky takes a forge-opened card."""
     for e in evs:
-        pk = _packet_of(e)
-        if not pk:
-            continue
         key = _key(e, sha_num)
         c = cards.get(key) if key else None
         if not c:
             continue
-        c["packet"].update(pk)
+        pk = _event_packet(e, c)
+        if not pk:
+            continue
+        if c.get("kind") == "issue" and e.get("kind") in _COMMENT_KINDS:
+            _merge_comment_packet(c["packet"], pk)
+        else:
+            c["packet"].update(pk)
         if e.get("packet_file"):
             c["packet_file"] = True
         seat = _next_owner_seat(c["packet"].get("next owner"))
@@ -292,7 +449,7 @@ def _assign_issue_owners(cards, evs, sha_num):
         c = cards.get(key) if key else None
         if not c or c.get("kind") != "issue":
             continue
-        pk = _packet_of(e)
+        pk = _event_packet(e, c)
         if kind == "issue_open":
             board = str(e.get("board_owner") or "").strip().lower()
             c["_explicit_board_owner"] = board in card_owner.SEATS
@@ -313,7 +470,7 @@ def _assign_issue_owners(cards, evs, sha_num):
                     c["owner"] = nxt
         elif not c.get("_explicit_board_owner") and pk:
             # A later packet from a fleet seat can reassign the issue.
-            if fleet_from(e.get("from")) or event_seat(e) and fleet_from(event_seat(e)):
+            if _comment_author(e)[0] or (e.get("kind") not in _COMMENT_KINDS and (fleet_from(e.get("from")) or event_seat(e) and fleet_from(event_seat(e)))):
                 responsible = card_owner.responsible_seat(pk)
                 if responsible:
                     c["owner"] = responsible
@@ -993,6 +1150,7 @@ def model(extra_events=None, now=None, prompts=None, held=None):
             mb = e.get("merged_by")
             if isinstance(mb, str) and mb.strip():
                 c["merged_by"] = mb.strip()[:80]
+    reply_states = issue_reply_states(evs, sha_num)
     out, settled, transitions = [], [], []
     by_id = {}
     for e in evs:
@@ -1112,6 +1270,15 @@ def model(extra_events=None, now=None, prompts=None, held=None):
                  raci_missing=raci_missing,
                  beats=[{k: v for k, v in b.items() if not k.startswith("_")} for b in shown],
                  last_beat_t=int(last_t * 1000), stall=stall, closed_t=int(closed_t * 1000) if closed else 0)
+        rs = reply_states.get(c.get("key")) if c.get("kind") == "issue" else None
+        if rs:
+            if rs.get("reply"):
+                c["r_reply"] = dict(rs["reply"])
+                c["stall"] = False
+            if rs.get("handoff_t"):
+                c["comment_handoff_t"] = rs["handoff_t"]
+            if rs.get("ask_t") and not rs.get("reply"):
+                c["r_ask_t"] = rs["ask_t"]
         close_id = str(c.pop("_close_id", "") or "")
         transitions.extend(_card_transitions(c, beats, by_id, merged, explicit_close, close_id))
         if display_drop:

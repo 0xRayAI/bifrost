@@ -1052,7 +1052,7 @@ function applyActivityBeats(cards, { activity = [], seats, now, board, repos, ro
     }
     const prev = Number(card.last_beat_t) || 0;
     const last = Math.max(prev, activityAt);
-    const stall = Number.isFinite(now) ? now - last >= ACTIVITY_STALL_MS : false;
+    const stall = !(card.kind === 'issue' && card.r_reply) && Number.isFinite(now) ? now - last >= ACTIVITY_STALL_MS : false;
     const same = !changed && card.activity_at === activityAt && card.activity_seat === activitySeat
       && card.last_beat_t === last && card.stall === stall;
     if (same) return card;
