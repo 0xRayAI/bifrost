@@ -565,6 +565,23 @@ def cmd_pass(now=None):
             continue
         r_back.append({**e, "id": f"{k}:r:{seat}", "_r_only": True})
     r_sent = {k: v for k, v in r_sent.items() if k in seen or k in ev}
+    # #193: do not re-file a missed packet R assignment after that seat replied, or to a seat that handed the issue off.
+    if r_back:
+        import live_board
+        reply_states = live_board.issue_reply_states(list(ev.values()))
+        kept_back = []
+        for e in r_back:
+            st = reply_states.get(live_board._key(e, {})) if e.get("kind") in ("issue_open", "issue_comment", "comment") else None
+            if st:
+                seat = packet_r_seat(e, r_roles)
+                current = st.get("r") or ""
+                if current and seat and live_board._norm_packet_seat(seat) != current:
+                    continue
+                reply = st.get("reply")
+                if reply and reply.get("seat") == current and int(reply.get("t") or 0) >= int(_t(e) * 1000):
+                    continue
+            kept_back.append(e)
+        r_back = kept_back
     new = new + edits + changed + r_back
     # `new` is already inside the floor: seed grace on the first pass, route max age after that.
     # History was marked seen above and is not in this list. Deliver the grace window on the seed pass too,

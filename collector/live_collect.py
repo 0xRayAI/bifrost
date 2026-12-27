@@ -492,6 +492,12 @@ def open_numbers(c, repos, max_pages=20):
     return out
 
 
+def _trusted_comment_login(login) -> bool:
+    """A fleet seat/bot or the owner wrote this comment (#193)."""
+    import live_board
+    return bool(live_board._comment_author({"actor": login} if login else {})[0])
+
+
 def fleet_only(events: list) -> list:
     """Drop GitHub-sourced events that would show a login outside the fleet map.
     Local events (lab bugs, prompts) stay even when from or to is Others.
@@ -1681,6 +1687,10 @@ class RepoCollector:
             cur = min(cur, back) if cur else cur
             self.st["etags"].pop("comments", None)
             self.st["bf"]["comments:cursorbot"] = True
+        if not self.st["bf"].get("comments:packets193"):   # one-time: re-read comments dropped before lookout/nibbler were mapped
+            back = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cur = min(cur, back) if cur else cur
+            self.st["etags"].pop("comments", None)
         newest = self.st["cur"].get("comments")
         for cm in self.paged(c, f"/repos/{self.repo}/issues/comments", {"sort": "updated", "direction": "desc"},
                              "comments", stop=lambda x: gh_before(x.get("updated_at"), cur)):
@@ -1694,12 +1704,17 @@ class RepoCollector:
             k = "pr_comment" if is_pr else "issue_comment"
             to = self.pr_node(n) if is_pr else self.issue_node(n)
             packet = live_packet.parse(body) or None
+            comment_meta = None if is_pr else live_packet.comment_metadata(body)
+            if not is_pr:
+                # #193: an issue comment routes and assigns only through a real ## Packet block by a trusted author.
+                packet = (comment_meta.get("packet") or None) if _trusted_comment_login(login) else None
             self.put(f"{self.repo}{'#' if is_pr else '!'}{n}:comment:{cm['id']}", cm["created_at"], node(login), to, k,
                      f"{login or '?'} comment · {self.short} {'#' if is_pr else 'issue #'}{n}", cm["html_url"], n,
                      actor=login, resolved=True if RESOLVED_RE.search(body) else None,   # flags only
                      parked=True if PARKED_COMMENT_RE.match(body) else None,
                      start_after=comment_start_after(body),
                      hold=hold, mentions=mentions(body), asks=phrase_asks(body), packet=packet,
+                     comment_meta=comment_meta,
                      pr_merged=self.pr_merged(n) if is_pr else None)
             if is_pr:
                 self.st.setdefault("enrich", {})[str(n)] = True   # a comment is a reason to re-read reviews
@@ -1717,6 +1732,8 @@ class RepoCollector:
         self.st["cur"]["comments"] = newest
         if self._etag_new:
             self.st["etags"]["comments"] = self._etag_new
+        if getattr(self, "_paged_status", None) in ("done", "not_modified"):
+            self.st["bf"]["comments:packets193"] = True
         for n, v in self.st["reviewer"].items():   # latest verdict per PR, stable id
             word = v["result"] or v["verdict"]
             kind = {"PASS": "critic_pass", "FIX": "critic_fail", "FAIL": "critic_fail", "HOLD": "critic_fail"}.get(word, "critic_recheck")

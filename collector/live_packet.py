@@ -311,3 +311,107 @@ def parse(body):
         if value:
             out["raci"] = value
     return out
+
+
+# #193: only a real "## Packet" block in an issue comment can change the card's packet.
+_COMMENT_HEADING = re.compile(r"^ {0,3}##[ \t]+Packet[ \t]*$", re.I)
+_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+_FIELD_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?([A-Za-z _]{3,20}?)(?:\*\*)?[ \t]*:[ \t]*(.+)$")
+_ANY_FIELD = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?[A-Za-z][A-Za-z _/-]{0,30}(?:\*\*)?[ \t]*:")
+_SIGNATURE = re.compile(r"^\s*(?:—|–|--|-)\s*\**(?:0xRay\s+)?([A-Za-z][A-Za-z0-9-]*)\**\s*[^\w\s]*\s*$", re.I)
+_SEAT_TRAILER = re.compile(r"^\s*Seat:\s*([A-Za-z0-9-]{2,16})\s*$", re.I)
+
+
+def _visible_comment_lines(body):
+    """Lines outside fenced code and HTML comments. None marks a fenced region."""
+    text = re.sub(r"<!--.*?(?:-->|\Z)", "", str(body or "").replace("\r\n", "\n").replace("\r", "\n"), flags=re.S)
+    fence = ""
+    out = []
+    for line in text.split("\n"):
+        m = _FENCE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = ""
+            out.append(None)
+            continue
+        if m:
+            fence = m.group(1)
+            out.append(None)
+            continue
+        out.append(line)
+    return out
+
+
+def parse_comment_packet(body):
+    """Fields of real, unquoted, unfenced '## Packet' blocks. Prose, 'Packet:' lines and standalone raci are ignored."""
+    lines = _visible_comment_lines(body)
+    out = {}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line is None or not _COMMENT_HEADING.match(line):
+            continue
+        block = []
+        subsection = False
+        while i < len(lines):
+            cur = lines[i]
+            if cur is None:
+                break
+            s = cur.strip()
+            heading = re.match(r"^ {0,3}(#{1,6})(?:\s+(.*?))?\s*$", cur)
+            if heading:
+                if len(heading.group(1)) <= 2:
+                    break
+                name = _key(re.sub(r":\s*$", "", heading.group(2) or ""))
+                if not name:
+                    break
+                block.append(cur)
+                subsection = True
+                i += 1
+                continue
+            if re.match(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$", cur):
+                break
+            if not s:
+                i += 1
+                continue
+            if cur.startswith(("    ", "\t")) or s.startswith(">"):
+                break
+            field = _FIELD_LINE.match(cur)
+            if (field and _key(field.group(1))) or _LETTER.match(cur):
+                block.append(cur)
+                subsection = False
+            elif _ANY_FIELD.match(cur):
+                pass   # another packet field that the card does not store
+            elif subsection:
+                block.append(cur)
+            else:
+                break   # prose after the fields ends the block
+            i += 1
+        if block:
+            out.update(_parse_packet("## Packet\n" + "\n".join(block)))
+    return out
+
+
+def comment_signature(body):
+    """The seat named by a final signature line ('— 0xRay Voice') or a 'Seat:' trailer. Only an owner's comment uses it."""
+    lines = [ln for ln in _visible_comment_lines(body) if ln is not None and ln.strip()]
+    if not lines:
+        return ""
+    last = lines[-1].replace(chr(96), "")
+    m = _SEAT_TRAILER.match(last) or _SIGNATURE.match(last)
+    return m.group(1).strip().lower() if m else ""
+
+
+def comment_metadata(body):
+    """Sanitized metadata kept from an issue comment. The body itself is never stored."""
+    meta = {"v": 1}
+    packet = parse_comment_packet(body)
+    if packet:
+        meta["packet"] = packet
+    signed = comment_signature(body)
+    if signed:
+        meta["signed"] = signed
+    if not str(body or "").strip():
+        meta["empty"] = True
+    return meta
