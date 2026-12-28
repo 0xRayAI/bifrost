@@ -14,5 +14,5 @@ test('the page overlay does not name a team, and portraits are not in the public
   const shipped = fs.readdirSync(path.join(root, 'public', 'avatars')).filter(name => name.endsWith('.png'));
   assert.deepEqual(shipped, []);
   const kept = fs.readdirSync(path.join(root, 'config', 'avatars')).filter(name => name.endsWith('.png')).sort();
-  assert.deepEqual(kept, ['arch1.png', 'blaze.png', 'blinky.png', 'critic.png', 'forge.png', 'herald.png', 'near.png']);
+  assert.deepEqual(kept, ['arch1.png', 'blaze.png', 'blinky.png', 'critic.png', 'dynamo.png', 'forge.png', 'herald.png', 'lookout.png', 'near.png', 'nibbler.png', 'rivet.png', 'voice.png']);
 });
