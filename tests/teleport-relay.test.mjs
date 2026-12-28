@@ -303,6 +303,80 @@ test('expired bundle is deleted on access and TTL cannot exceed 24 hours', async
   } finally { await stop(s); }
 });
 
+test('aggregate storage cap: 507 on declared and streamed overflow; stored bundles count; delete frees space', async () => {
+  const total = 3 * 1024;
+  const s = start({ TELEPORT_MAX_BYTES: String(4 * 1024), TELEPORT_MAX_TOTAL_BYTES: String(total) });
+  try {
+    await s.ready;
+    const a = await put(crypto.randomBytes(2048), {}, s);
+    assert.equal(a.status, 201, a.body.toString());
+    const { id } = JSON.parse(a.body);
+    const filesBefore = s.files();
+
+    // Content-Length that would cross the total is rejected before any write.
+    const declared = await put(crypto.randomBytes(2048), {}, s);
+    assert.equal(declared.status, 507);
+    assert.deepEqual(s.files(), filesBefore);
+
+    // A chunked upload is cut off mid-stream when it crosses the total.
+    const chunked = await raw(s, 'POST', '/teleport', {
+      chunks: [Buffer.alloc(512, 1), Buffer.alloc(512, 2), Buffer.alloc(512, 3)],
+    });
+    assert.equal(chunked.status, 507);
+    await until(() => JSON.stringify(s.files()) === JSON.stringify(filesBefore));
+
+    // Under the total still works, and deleting frees space for a larger one.
+    const small = await put(crypto.randomBytes(1024), {}, s);
+    assert.equal(small.status, 201, small.body.toString());
+    assert.equal((await raw(s, 'DELETE', '/teleport/' + id)).status, 200);
+    const again = await put(crypto.randomBytes(2048), {}, s);
+    assert.equal(again.status, 201, again.body.toString());
+  } finally { await stop(s); }
+});
+
+test('aggregate cap counts bundles already on disk at startup and in-flight uploads', async () => {
+  const s = start({ TELEPORT_MAX_BYTES: String(4 * 1024), TELEPORT_MAX_TOTAL_BYTES: String(3 * 1024) });
+  let open = null;
+  try {
+    await s.ready;
+    open = openUpload(s, Buffer.alloc(2048, 9));
+    await until(() => s.files().some(f => f.endsWith('.part') && fs.statSync(path.join(s.dir, f)).size >= 2048));
+    const r = await put(crypto.randomBytes(2048), {}, s);
+    assert.equal(r.status, 507);
+  } finally { if (open) open.destroy(); }
+  // Restart on the same volume: the stored bundle still counts toward the total.
+  try {
+    await until(() => !s.files().some(f => f.endsWith('.part')));
+    const a = await put(crypto.randomBytes(2048), {}, s);
+    assert.equal(a.status, 201, a.body.toString());
+    s.child.kill();
+    await new Promise(r => s.child.once('exit', r));
+    const s2 = start({ MESH_DATA_DIR: s.data, TELEPORT_MAX_BYTES: String(4 * 1024), TELEPORT_MAX_TOTAL_BYTES: String(3 * 1024) });
+    try {
+      await s2.ready;
+      assert.equal((await put(crypto.randomBytes(2048), {}, s2)).status, 507);
+    } finally { await stop(s2); }
+  } finally { await stop(s); }
+});
+
+test('concurrent upload cap returns 429 and frees the slot when an upload ends', async () => {
+  const s = start({ TELEPORT_MAX_UPLOADS: '2' });
+  const open = [];
+  try {
+    await s.ready;
+    open.push(openUpload(s, Buffer.alloc(64, 1)), openUpload(s, Buffer.alloc(64, 2)));
+    await until(() => s.files().filter(f => f.endsWith('.part')).length === 2);
+    const before = s.files();
+    const r = await put(Buffer.from('third'), {}, s);
+    assert.equal(r.status, 429);
+    assert.deepEqual(s.files(), before);
+    open.shift().destroy();
+    await until(() => s.files().filter(f => f.endsWith('.part')).length === 1);
+    const ok = await put(Buffer.from('third'), {}, s);
+    assert.equal(ok.status, 201, ok.body.toString());
+  } finally { for (const o of open) o.destroy(); await stop(s); }
+});
+
 test('authenticated uploads outlive the general request timeout; other requests do not', async () => {
   const { createTeleportRelay } = await import('../teleport-relay.mjs');
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'teleport-timeout-'));

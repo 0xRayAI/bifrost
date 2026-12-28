@@ -8,6 +8,12 @@ import { pipeline } from 'node:stream/promises';
 
 export const TELEPORT_HARD_MAX_BYTES = 100 * 1024 * 1024;
 export const TELEPORT_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+// The relay shares MESH_DATA_DIR with board state, archive and history, so the
+// total it may hold (stored bundles plus in-flight uploads) is capped too.
+export const TELEPORT_HARD_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024;
+export const TELEPORT_DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+export const TELEPORT_HARD_MAX_UPLOADS = 8;
+export const TELEPORT_DEFAULT_MAX_UPLOADS = 3;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const FILE = /^([0-9a-f-]{36})\.(bin|json|part|meta\.part)$/;
 
@@ -15,10 +21,10 @@ class RelayError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-function bounded(value, max) {
-  if (value == null || !/^\d+$/.test(String(value))) return max;
+function bounded(value, max, fallback = max) {
+  if (value == null || !/^\d+$/.test(String(value))) return fallback;
   const n = Number(value);
-  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, max) : max;
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, max) : fallback;
 }
 
 export function isTeleportPath(req, p) {
@@ -34,6 +40,8 @@ const TELEPORT_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 const extendedUploads = new WeakMap(); // socket -> { req, deadline }
 const extendedServers = new WeakSet();
 
+// Uses Node's internal 'http.server.connections' tracker (checked on Node 24.22.1, the Dockerfile base, and 24.24.0).
+// If that internal changes, this is a no-op and the normal 30-second timeout applies.
 function extendUploadTimeout(req) {
   const socket = req.socket;
   const server = socket && socket.server;
@@ -63,7 +71,11 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
   const dir = path.join(env.MESH_DATA_DIR || '/data', 'teleport');
   const maxBytes = bounded(env.TELEPORT_MAX_BYTES, TELEPORT_HARD_MAX_BYTES);
   const ttlMs = bounded(env.TELEPORT_TTL_MS, TELEPORT_MAX_TTL_MS);
-  const uploads = new Map();   // id -> { started, expire() }
+  const maxTotal = bounded(env.TELEPORT_MAX_TOTAL_BYTES, TELEPORT_HARD_MAX_TOTAL_BYTES, TELEPORT_DEFAULT_MAX_TOTAL_BYTES);
+  const maxUploads = bounded(env.TELEPORT_MAX_UPLOADS, TELEPORT_HARD_MAX_UPLOADS, TELEPORT_DEFAULT_MAX_UPLOADS);
+  const uploads = new Map();   // id -> { started, reserved, expire() }
+  let stored = 0;              // bytes of .bin files on disk; recounted by every sweep
+  const inFlight = () => { let n = 0; for (const u of uploads.values()) n += u.reserved; return n; };
   const downloads = new Map(); // id -> Set of read streams
   let timer = null, expiryTimer = null;
 
@@ -102,7 +114,10 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
   }
 
   function wipe(id) {
+    let size = 0;
+    try { size = fs.lstatSync(file(id, 'bin')).size; } catch { /* gone */ }
     const hadBin = remove(file(id, 'bin'));
+    if (hadBin) stored = Math.max(0, stored - size);
     const hadMeta = remove(file(id, 'json'));
     for (const s of downloads.get(id) || []) s.destroy(new Error('bundle removed'));
     return hadBin || hadMeta;
@@ -149,6 +164,11 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
         consider(meta.expiresAt);
       }
     }
+    let total = 0;
+    for (const id of ids) {
+      try { total += fs.lstatSync(file(id, 'bin')).size; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    stored = total;
     armExpiry(next);
   }
 
@@ -183,6 +203,10 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
       if (!/^\d+$/.test(String(cl))) throw new RelayError(400, 'invalid content-length');
       if (Number(cl) > maxBytes) throw new RelayError(413, 'too large');
     }
+    // Aggregate guards run before anything is written.
+    if (uploads.size >= maxUploads) throw new RelayError(429, 'too many uploads');
+    const declared = cl === undefined ? 0 : Number(cl);
+    if (stored + inFlight() + declared > maxTotal) throw new RelayError(507, 'relay storage full');
     const expected = req.headers['x-teleport-sha256'];
     if (expected !== undefined && (typeof expected !== 'string' || !/^[0-9a-fA-F]{64}$/.test(expected)))
       throw new RelayError(400, 'invalid sha256');
@@ -205,10 +229,12 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
       req.destroy(new RelayError(408, 'upload timed out'));
     }, TELEPORT_UPLOAD_TIMEOUT_MS);
     uploadTimer.unref();
-    uploads.set(id, {
+    const entry = {
       started: Date.now(),
+      reserved: declared,
       expire() { expired = true; req.destroy(new RelayError(408, 'upload expired')); },
-    });
+    };
+    uploads.set(id, entry);
 
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -220,6 +246,12 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
         if (expired) throw new RelayError(408, 'upload expired');
         bytes += chunk.length;
         if (bytes > maxBytes) throw new RelayError(413, 'too large');
+        if (bytes > entry.reserved) {
+          // A chunked (or longer than declared) upload grows its reservation as it streams.
+          const growth = bytes - entry.reserved;
+          if (stored + inFlight() + growth > maxTotal) throw new RelayError(507, 'relay storage full');
+          entry.reserved = bytes;
+        }
         hash.update(chunk);
         let off = 0;
         while (off < chunk.length) {
@@ -245,6 +277,7 @@ export function createTeleportRelay({ env = process.env, authenticate, json, hea
       fs.renameSync(tmp, file(id, 'bin'));
       committed = true;
       uploads.delete(id);
+      stored += bytes;
       record('stored', id, seat, meta);
       safeSweep();
       return json(req, res, 201, { id, sha256, bytes, expiresAt: iso(meta.expiresAt) }, { 'X-Teleport-Sha256': sha256 });
