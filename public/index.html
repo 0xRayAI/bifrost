@@ -609,6 +609,10 @@ footer a { color: var(--foot); }
 .earpiece-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; }
 .earpiece-bars i { display: block; width: 3px; border-radius: 1px; background: var(--spectrum-edge); min-height: 2px; }
 .earpiece a { color: var(--badge-held-fg); }
+.earpiece-audio { font: inherit; font-size: 12px; line-height: 1; min-width: 26px; padding: 3px 6px; border-radius: 999px; cursor: pointer;
+  color: var(--on); border: 1px solid var(--spectrum-edge); background: var(--spectrum-bg); }
+.earpiece-audio[aria-pressed="true"] { background: var(--on); color: var(--spectrum-bg); }
+.earpiece-audio:focus-visible { outline: 2px solid var(--on); outline-offset: 1px; }
 .earpiece-bars.beat i { animation: earpiece-beat var(--earpiece-beat, 500ms) ease-in-out infinite alternate; transform-origin: bottom; }
 @keyframes earpiece-beat { from { transform: scaleY(1); } to { transform: scaleY(.45); } }
 .earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label { animation: earpiece-flash .45s ease-out 1; }
@@ -778,6 +782,15 @@ footer a { color: var(--foot); }
   var REPLAY_HISTORY_RETRY_MS = 3000;
   var replayKey = '';
   var inReplay = false;
+  // Embedded Earpiece audio (#237): one play/pause toggle. Starts paused (browser autoplay policy).
+  // With uploaded audio (GET /clock audio.url) it plays <audio src="/clock/audio?v=<sha256>"> in the page;
+  // with none it falls back to a quiet Web Audio beat synth synced to the accent bars.
+  var audioBtn = null, linkEl = null, barsSig = '';
+  var audioOn = false;
+  var audioMeta = null;
+  var audioEl = null, audioSrc = '';
+  var audioCtx = null;
+  var lastPlayedAccent = -1;
   function clearTimers() {
     if (stepTimer) { clearTimeout(stepTimer); stepTimer = 0; }
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
@@ -786,6 +799,10 @@ footer a { color: var(--foot); }
     clearTimers();
     latest = null;
     metaEl = null; barsEl = null; labelEl = null;
+    audioBtn = null; linkEl = null; barsSig = '';
+    stopEmbedded(true);
+    audioOn = false;
+    lastPlayedAccent = -1;
     box.hidden = true;
     box.className = 'earpiece';
     box.style.removeProperty('--earpiece-beat-ms');
@@ -796,6 +813,162 @@ footer a { color: var(--foot); }
     if (cls) el.className = cls;
     if (text != null) el.textContent = text;
     return el;
+  }
+  function safeAudioMeta(a) {
+    if (!a || typeof a !== 'object' || a.url !== '/clock/audio') return null;
+    if (typeof a.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(a.sha256)) return null;
+    return { url: '/clock/audio', sha256: a.sha256 };
+  }
+  function embeddedSrc() { return audioMeta ? '/clock/audio?v=' + audioMeta.sha256 : ''; }
+  function stopEmbedded(reset) {
+    if (!audioEl) return;
+    try { if (typeof audioEl.pause === 'function') audioEl.pause(); } catch (e) {}
+    if (reset) { try { audioEl.currentTime = 0; } catch (e) {} }
+  }
+  function startEmbedded() {
+    if (!audioMeta) return;
+    try {
+      if (!audioEl) {
+        if (typeof document.createElement !== 'function') return;
+        audioEl = document.createElement('audio');
+        audioEl.loop = true;
+        audioEl.preload = 'none';
+        audioEl.setAttribute('loop', '');
+        audioEl.setAttribute('preload', 'none');
+      }
+      var src = embeddedSrc();
+      if (audioSrc !== src) { audioEl.src = src; audioSrc = src; }
+      var p = typeof audioEl.play === 'function' ? audioEl.play() : null;
+      if (p && typeof p.catch === 'function') p.catch(function () {});
+    } catch (e) {}
+  }
+  function rememberAudio(d) {
+    if (!d || typeof d !== 'object' || !('audio' in d)) return;
+    var next = safeAudioMeta(d.audio);
+    var prevSha = audioMeta ? audioMeta.sha256 : '';
+    var nextSha = next ? next.sha256 : '';
+    audioMeta = next;
+    if (prevSha === nextSha) return;
+    // sound uploaded a new mix (or removed it): swap the source, keep playing only if already on.
+    var live = audioOn && !box.hidden && !!latest;
+    if (!next) {
+      // Uploaded audio went away: fall back to the beat synth if the listener had sound on.
+      stopEmbedded(true);
+      audioSrc = '';
+      lastPlayedAccent = -1;
+      paintButton();
+      return;
+    }
+    if (audioEl) {
+      stopEmbedded(true);
+      audioEl.src = embeddedSrc();
+      audioSrc = embeddedSrc();
+    }
+    if (live) startEmbedded(); // new mix keeps playing only if already on
+    paintButton();
+  }
+  function ensureCtx() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+        var p = audioCtx.resume();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      }
+      return audioCtx;
+    } catch (e) { return null; }
+  }
+  function synthAccent(idx) {
+    try {
+      var ctx = audioCtx;
+      if (!ctx || typeof ctx.createOscillator !== 'function' || !latest) return;
+      var accents = Array.isArray(latest.accents) ? latest.accents : [];
+      var level = Number(accents[idx]);
+      if (!isFinite(level)) level = 0;
+      var now = ctx.currentTime;
+      var downbeat = (idx % 4 === 0) || (latest.kick === true && level >= 0.7);
+      if (downbeat) {
+        var kick = ctx.createOscillator();
+        var kg = ctx.createGain();
+        kick.type = 'sine';
+        kick.frequency.setValueAtTime(130, now);
+        kick.frequency.exponentialRampToValueAtTime(42, now + 0.11);
+        kg.gain.setValueAtTime(0.0001, now);
+        kg.gain.exponentialRampToValueAtTime(0.16, now + 0.008);
+        kg.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+        kick.connect(kg); kg.connect(ctx.destination);
+        kick.start(now); kick.stop(now + 0.12);
+      }
+      if (level > 0.15) {
+        var tick = ctx.createOscillator();
+        var tg = ctx.createGain();
+        tick.type = 'triangle';
+        tick.frequency.setValueAtTime(1900, now);
+        var vol = 0.025 + 0.05 * Math.min(1, level);
+        tg.gain.setValueAtTime(0.0001, now);
+        tg.gain.exponentialRampToValueAtTime(vol, now + 0.003);
+        tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+        if (typeof ctx.createBiquadFilter === 'function') {
+          var hp = ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.setValueAtTime(1200, now);
+          tick.connect(hp); hp.connect(tg);
+        } else tick.connect(tg);
+        tg.connect(ctx.destination);
+        tick.start(now); tick.stop(now + 0.045);
+      }
+    } catch (e) {}
+  }
+  function maybeSynth(step) {
+    if (!audioOn || audioMeta || !latest || !step) return;
+    var idx = step.activeAccent;
+    if (typeof idx !== 'number' || idx === lastPlayedAccent) return;
+    lastPlayedAccent = idx;
+    if (idx < 0) return;
+    synthAccent(idx);
+  }
+  function paintButton() {
+    if (!audioBtn) return;
+    audioBtn.textContent = audioOn ? '\u275a\u275a' : '\u25b6';
+    audioBtn.setAttribute('aria-pressed', audioOn ? 'true' : 'false');
+    var verb = audioOn ? 'Pause' : 'Play';
+    audioBtn.setAttribute('aria-label', verb + ' Earpiece audio');
+    audioBtn.title = (audioOn ? 'Pause' : 'Play') + (audioMeta ? ' track' : ' beat');
+  }
+  function toggleAudio() {
+    audioOn = !audioOn;
+    if (audioOn) {
+      lastPlayedAccent = -1;
+      if (audioMeta) startEmbedded();
+      else ensureCtx(); // created/resumed inside the click gesture
+    } else {
+      stopEmbedded(false);
+    }
+    paintButton();
+    if (audioOn && !audioMeta && latest) paintStep();
+  }
+  function onStripClick(ev) {
+    var t = ev && ev.target;
+    for (var hops = 0; t && hops < 3; hops++) {
+      if (t === audioBtn && audioBtn) { toggleAudio(); return; }
+      if (t === box) return;
+      t = t.parentNode;
+    }
+  }
+  // Delegated on #earpiece so the handler survives re-renders and beat ticks.
+  if (typeof box.addEventListener === 'function') box.addEventListener('click', onStripClick);
+  // box.children is a live HTMLCollection in a browser: it has no indexOf, so membership goes by parentNode
+  // and order by Array.prototype.indexOf.call (bifrost#238 review 6533821219).
+  function inBox(el) { return !!el && el.parentNode === box; }
+  function kidIndex(el) { return Array.prototype.indexOf.call(box.children, el); }
+  function ensureButton() {
+    if (inBox(audioBtn)) return;
+    audioBtn = document.createElement('button');
+    audioBtn.type = 'button';
+    audioBtn.className = 'earpiece-audio';
+    paintButton();
+    box.appendChild(audioBtn);
   }
   function playhead() {
     if (typeof window.bifrostReplayPlayhead !== 'function') return null;
@@ -819,6 +992,7 @@ footer a { color: var(--foot); }
     if (latest.kick) bits.push('kick');
     if (latest.drop) bits.push('drop');
     if (metaEl) metaEl.textContent = bits.join(' · ');
+    maybeSynth(step);
     if (barsEl) {
       var kids = barsEl.children;
       for (var i = 0; i < kids.length; i++) {
@@ -828,34 +1002,62 @@ footer a { color: var(--foot); }
     if (stepTimer) clearTimeout(stepTimer);
     stepTimer = setTimeout(paintStep, inReplay ? 80 : Math.max(30, Math.round(step.nextStepMs)));
   }
+  function syncBars(view) {
+    var sig = view.accents.join(',') + '|' + (view.beatMs || 0);
+    if (barsEl && sig === barsSig && inBox(barsEl)) return;
+    if (inBox(barsEl)) box.removeChild(barsEl);
+    barsEl = null;
+    barsSig = sig;
+    if (!view.accents.length) return;
+    barsEl = span('earpiece-bars' + (view.beatMs ? ' beat' : ''), null);
+    barsEl.setAttribute('aria-hidden', 'true');
+    if (view.beatMs) barsEl.style.setProperty('--earpiece-beat', view.beatMs + 'ms');
+    for (var i = 0; i < view.accents.length; i++) {
+      var bar = document.createElement('i');
+      bar.style.height = Math.max(2, Math.round(view.accents[i] * 16)) + 'px';
+      barsEl.appendChild(bar);
+    }
+    // Keep order label, meta, bars, link, button: insert before the link or the button when present.
+    var before = inBox(linkEl) ? linkEl : (inBox(audioBtn) ? audioBtn : null);
+    if (before && typeof box.insertBefore === 'function') box.insertBefore(barsEl, before);
+    else box.appendChild(barsEl);
+  }
+  function syncLink(view) {
+    var ok = view.href && view.href.indexOf('https://') === 0 && L.earpieceHref(view.href);
+    if (!ok) {
+      if (inBox(linkEl)) box.removeChild(linkEl);
+      linkEl = null;
+      return;
+    }
+    if (!linkEl) {
+      linkEl = document.createElement('a');
+      linkEl.target = '_blank';
+      linkEl.rel = 'noopener noreferrer';
+    }
+    linkEl.href = view.href;
+    linkEl.textContent = view.title || 'Now playing';
+    if (!inBox(linkEl)) {
+      if (inBox(audioBtn) && typeof box.insertBefore === 'function') box.insertBefore(linkEl, audioBtn);
+      else box.appendChild(linkEl);
+    } else if (inBox(audioBtn) && kidIndex(audioBtn) < kidIndex(linkEl)) {
+      box.removeChild(audioBtn);
+      box.appendChild(audioBtn);
+    }
+  }
+  // Updates the strip in place: the play/pause button node is never rebuilt while the strip stays visible,
+  // so a 5 s poll or a beat tick cannot drop a click.
   function render(view) {
     latest = view;
-    while (box.firstChild) box.removeChild(box.firstChild);
+    if (box.hidden) {
+      while (box.firstChild) box.removeChild(box.firstChild);
+      labelEl = null; metaEl = null; barsEl = null; linkEl = null; audioBtn = null; barsSig = '';
+    }
     box.className = 'earpiece' + (view.kick ? ' kick' : '') + (view.drop ? ' drop' : '');
-    labelEl = span('earpiece-label', 'Earpiece');
-    box.appendChild(labelEl);
-    metaEl = span('earpiece-meta', '');
-    box.appendChild(metaEl);
-    barsEl = null;
-    if (view.accents.length) {
-      barsEl = span('earpiece-bars' + (view.beatMs ? ' beat' : ''), null);
-      barsEl.setAttribute('aria-hidden', 'true');
-      if (view.beatMs) barsEl.style.setProperty('--earpiece-beat', view.beatMs + 'ms');
-      for (var i = 0; i < view.accents.length; i++) {
-        var bar = document.createElement('i');
-        bar.style.height = Math.max(2, Math.round(view.accents[i] * 16)) + 'px';
-        barsEl.appendChild(bar);
-      }
-      box.appendChild(barsEl);
-    }
-    if (view.href && view.href.indexOf('https://') === 0 && L.earpieceHref(view.href)) {
-      var a = document.createElement('a');
-      a.href = view.href;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.textContent = view.title || 'Now playing';
-      box.appendChild(a);
-    }
+    if (!labelEl) { labelEl = span('earpiece-label', 'Earpiece'); box.appendChild(labelEl); }
+    if (!metaEl) { metaEl = span('earpiece-meta', ''); box.appendChild(metaEl); }
+    syncBars(view);
+    syncLink(view);
+    ensureButton();
     box.hidden = false;
     paintStep();
   }
@@ -930,6 +1132,7 @@ footer a { color: var(--foot); }
     if (age >= REPLAY_HISTORY_TTL_MS || (t > replayNewest && age >= REPLAY_HISTORY_AHEAD_MS)) loadReplayHistory(t);
   }
   function paintReplay(t) {
+    loadAudioMeta();
     refreshReplayHistory(t);
     var picked = L.earpieceReplayState ? L.earpieceReplayState(replayEvents, t) : null;
     if (!picked) {
@@ -975,18 +1178,29 @@ footer a { color: var(--foot); }
   function pollEarpiece() {
     var srvNow = 0;
     if (document.hidden) { hide(); return; }
-    if (playhead() != null) { schedulePoll(false); return; }
+    if (playhead() != null) { loadAudioMeta(); schedulePoll(false); return; }
     fetch('/clock', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
       srvNow = L.earpieceServerNow(r.headers.get('Date'), Date.now());
       clockSkew = (srvNow || Date.now()) - Date.now();
       return r.ok ? r.json() : null;
     }).then(function (d) {
       if (document.hidden) { hide(); return; }
+      rememberAudio(d);
       if (playhead() != null || inReplay) return;
       var view = d ? L.earpieceView(d, srvNow || Date.now()) : null;
       if (!view) { hide(); schedulePoll(false); }
       else { render(view); schedulePoll(true); }
     }).catch(function () { if (playhead() == null && !inReplay) { hide(); schedulePoll(false); } });
+  }
+  // Replay skips the live poll, so read the embedded-audio metadata on its own (throttled).
+  var audioMetaAt = 0;
+  function loadAudioMeta() {
+    var now = Date.now();
+    if (now - audioMetaAt < 5000 && audioMetaAt !== 0) return;
+    audioMetaAt = now;
+    fetch('/clock', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (d) { rememberAudio(d); }).catch(function () {});
   }
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) hide();
