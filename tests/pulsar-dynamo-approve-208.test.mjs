@@ -8,6 +8,28 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+
+// Local mock of the external Dynamo MCP (POST /call_connected_tool, evaluate_governance). Never calls hammer.rippel.ai.
+// mode.recommendation picks the verdict; mode.fail makes the mock answer HTTP 500 (fail-closed -> pending stays).
+const mcpMode = { recommendation: 'PASS', fail: false };
+async function mockDynamoMcp() {
+  const calls = [];
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = null;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+      calls.push({ path: req.url, body });
+      if (mcpMode.fail) { res.writeHead(500); res.end('boom'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tool: 'evaluate_governance', result: { recommendation: mcpMode.recommendation, governanceIsotopeId: 'blurrn-core-test', confidence: 0.9, resonanceScore: 0.8 } }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { calls, url: 'http://127.0.0.1:' + srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+}
+
 import { fileURLToPath } from 'node:url';
 import * as pulsarMod from '../pulsar.mjs';
 
@@ -66,7 +88,7 @@ function sinkServer() {
   }));
 }
 
-function startServer(dataDir, { sinkUrl, seatKeys, ingest }) {
+function startServer(dataDir, { sinkUrl, seatKeys, ingest, mcpUrl }) {
   const port = 28000 + Math.floor(Math.random() * 14000);
   const webhooks = {};
   for (const s of ['forge', 'critic', 'voice', 'dynamo']) webhooks[s] = { url: sinkUrl + '/' + s };
@@ -74,6 +96,7 @@ function startServer(dataDir, { sinkUrl, seatKeys, ingest }) {
     cwd: ROOT,
     env: {
       ...process.env,
+      DYNAMO_MCP_URL: mcpUrl,
       PORT: String(port), HOST: '127.0.0.1', MESH_DATA_DIR: dataDir, COLLECTOR: 'off',
       INGEST_SECRET: ingest, SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
       SEAT_KEYS: JSON.stringify(seatKeys), SEAT_WEBHOOKS: JSON.stringify(webhooks),
@@ -139,7 +162,9 @@ async function scenario(fn, { table } = {}) {
   // Dynamo dual-key: primary + secondary both valid.
   const seatKeys = Object.fromEntries(Object.entries(keys).filter(([k]) => !k.startsWith('dynamo')).map(([k, v]) => [k, hash(v)]));
   seatKeys.dynamo = [hash(keys.dynamo), hash(keys.dynamo2)];
-  const srv = startServer(data, { sinkUrl: sink.url, seatKeys, ingest });
+  const mcp = await mockDynamoMcp();
+  mcpMode.recommendation = 'PASS'; mcpMode.fail = false;
+  const srv = startServer(data, { sinkUrl: sink.url, seatKeys, ingest, mcpUrl: mcp.url });
   const post = async (route, key, body, extraHeaders = {}) => {
     const headers = { 'content-type': 'application/json', ...extraHeaders };
     if (key) headers.authorization = 'Bearer ' + key;
@@ -151,10 +176,11 @@ async function scenario(fn, { table } = {}) {
   const get = async () => (await fetch(srv.base + '/pulsar')).json();
   try {
     await srv.ready;
-    await fn({ srv, data, sink, keys, ingest, post, get });
+    await fn({ srv, data, sink, keys, ingest, post, get, mcp });
   } finally {
     await stopServer(srv.child);
     await sink.close();
+    await mcp.close();
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
@@ -258,7 +284,8 @@ test('pass proposes a pending transfer; Dynamo approve finalizes, reject keeps h
 });
 
 test('HTTP: Blastr Run fanout to every eligible seat, no secret leak, solve waits for Dynamo, approve rotates algo', async () => {
-  await scenario(async ({ data, keys, post, get, srv }) => {
+  await scenario(async ({ data, keys, post, get, srv, mcp, sink }) => {
+    mcpMode.fail = true; // Dynamo MCP unavailable: the solve stays pending_dynamo (fail closed)
     const v = await openRace(get);
     assert.equal(v.wave, 'W14');
     assertNoSecrets(v, saved(data));
@@ -277,45 +304,42 @@ test('HTTP: Blastr Run fanout to every eligible seat, no secret leak, solve wait
     assert.equal(outsider.status, 403, JSON.stringify(outsider.body));
 
     const claim = await post('/pulsar/claim', keys.forge, { answer });
-    assert.equal(claim.status, 200, JSON.stringify(claim.body) + srv.logs());
-    assert.equal(claim.body.holder, null, 'solve does not flip holder');
-    const pt = claim.body.pendingTransfer;
+    assert.equal(claim.status, 503, JSON.stringify(claim.body) + srv.logs());
+    const cv = await get();
+    assert.equal(cv.holder, null, 'solve does not flip holder');
+    const pt = cv.pendingTransfer;
     assert.equal(pt.to, 'forge');
     assert.equal(pt.kind, 'race');
     assert.equal(pt.status, 'pending_dynamo');
-    assertNoSecrets(claim.body, saved(data));
+    assertNoSecrets(cv, saved(data));
     await sleep(400);
-    const approveId = 'pulsar:approve:W14:' + pt.id;
-    assert.equal(stored(data, 'dynamo').filter((l) => l.id === approveId).length, 1, 'one approve line to dynamo: ' + JSON.stringify(stored(data, 'dynamo')));
-    await get(); await get();
-    await sleep(200);
-    assert.equal(stored(data, 'dynamo').filter((l) => l.id === approveId).length, 1, 'approve line deduped');
+    assert.equal(stored(data, 'dynamo').filter((l) => String(l.id).startsWith('pulsar:approve:')).length, 0, 'no approve line to dynamo: ' + JSON.stringify(stored(data, 'dynamo')));
+    assert.equal(sink.got.filter((g) => g.path === '/dynamo').length, 0, 'no wake to dynamo');
+    assert.ok(saved(data).history.some((h) => h.kind === 'dynamo_error' && h.transferId === pt.id), 'dynamo_error noted');
     // Race lines acked once the solve is pending Dynamo.
     for (const seat of ['forge', 'critic', 'voice']) {
       assert.equal(acked(data, seat).has('pulsar:race:W14:' + seat), true, seat + ' race line acked after solve');
     }
     assert.equal(stored(data, 'forge').some((l) => l.id === 'pulsar:lead:W14:forge'), false, 'no lead before approval');
 
-    // Auth: unauthenticated 401; other seats 403 (including owner ingest is not a dynamo vote).
+    // Manual bot-seat approval is retired: unauthenticated 401; every seat key (dynamo included) gets 410.
     assert.equal((await post('/pulsar/approve', '', { approve: true })).status, 401);
-    for (const seat of ['forge', 'critic', 'voice', 'herald']) {
+    for (const seat of ['forge', 'critic', 'voice', 'herald', 'dynamo', 'dynamo2']) {
       const r = await post('/pulsar/approve', keys[seat], { approve: true });
-      assert.equal(r.status, 403, seat + ' must not vote: ' + JSON.stringify(r.body));
+      assert.equal(r.status, 410, seat + ' must not vote manually: ' + JSON.stringify(r.body));
     }
-    assert.equal((await post('/pulsar/vote', keys.critic, { approve: true })).status, 403);
-    assert.equal((await post('/pulsar/approve', keys.dynamo, { approve: true, transferId: 'xfer:wrong' })).status, 409);
-    assert.equal((await post('/pulsar/approve', keys.dynamo, { approve: 'yes' })).status, 400);
+    assert.equal((await post('/pulsar/vote', keys.critic, { approve: true })).status, 410);
     assert.equal((await get()).holder, null);
 
-    // Dynamo secondary key (dual-key) approves.
-    const ok = await post('/pulsar/vote', keys.dynamo2, { approve: true, transferId: pt.id });
+    // Programmatic retry re-invokes the Dynamo MCP; mock PASS approves.
+    mcpMode.fail = false;
+    const ok = await post('/pulsar/approve/retry', keys.voice, {});
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(ok.body.holder.seat, 'forge');
     assert.equal(ok.body.holder.wave, 'W14');
     assert.equal(ok.body.pendingTransfer, null);
     await sleep(400);
     assert.equal(stored(data, 'forge').filter((l) => l.id === 'pulsar:lead:W14:forge').length, 1, 'lead to winner after approval');
-    assert.equal(acked(data, 'dynamo').has(approveId), true, 'approve line acked after vote');
     const after = saved(data);
     assert.ok(Number.isInteger(after.algo.next), 'rotation scheduled');
     assert.notEqual(after.algo.next, before.race.algoIndex, 'next Blastr Run uses a different family');
@@ -325,13 +349,13 @@ test('HTTP: Blastr Run fanout to every eligible seat, no secret leak, solve wait
 
 test('HTTP: Dynamo reject keeps holder unchanged, rotates the hidden algorithm, opens a fresh Blastr Run', async () => {
   await scenario(async ({ data, keys, post, get }) => {
+    mcpMode.recommendation = 'REJECT';
     const v = await openRace(get);
     const before = saved(data);
     const claim = await post('/pulsar/claim', keys.critic, { answer: solvePrompt(v.race.prompt) });
     assert.equal(claim.status, 200, JSON.stringify(claim.body));
-    const pt = claim.body.pendingTransfer;
-    const no = await post('/pulsar/approve', keys.dynamo, { approve: false, transferId: pt.id, reason: 'not yet' });
-    assert.equal(no.status, 200, JSON.stringify(no.body));
+    const pt = { id: saved(data).history.find((h) => h.kind === 'dynamo_veto').transferId };
+    const no = claim;
     assert.equal(no.body.holder, null, 'veto keeps holder unchanged');
     assert.equal(no.body.pendingTransfer, null);
     assert.ok(no.body.race && no.body.race.open === true, 'fresh Blastr Run opened');
@@ -349,30 +373,33 @@ test('HTTP: Dynamo reject keeps holder unchanged, rotates the hidden algorithm, 
       assert.ok(lines.length >= 1, seat);
     }
     // The vetoed winner can solve the fresh race.
+    mcpMode.fail = true; // keep the next solve pending so the proposal is observable
     const again = await post('/pulsar/claim', keys.voice, { answer: solvePrompt(no.body.race.prompt) });
-    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.status, 503, JSON.stringify(again.body));
     assert.equal(again.body.pendingTransfer.to, 'voice');
   });
 });
 
 test('HTTP: manual POST /pulsar/pass requires Dynamo approval before holder flips', async () => {
   await scenario(async ({ data, keys, ingest, post, get }) => {
+    mcpMode.fail = true;
     await openRace(get);
     const pass = await post('/pulsar/pass', '', { seat: 'voice' }, { 'x-live-ingest': ingest });
-    assert.equal(pass.status, 200, JSON.stringify(pass.body));
-    assert.equal(pass.body.holder, null, 'pass does not flip holder before Dynamo');
-    const pt = pass.body.pendingTransfer;
+    assert.equal(pass.status, 503, JSON.stringify(pass.body));
+    const pv = await get();
+    assert.equal(pv.holder, null, 'pass does not flip holder before Dynamo');
+    const pt = pv.pendingTransfer;
     assert.equal(pt.kind, 'pass');
     assert.equal(pt.to, 'voice');
     await sleep(400);
-    const approveId = 'pulsar:approve:W14:' + pt.id;
-    assert.equal(stored(data, 'dynamo').filter((l) => l.id === approveId).length, 1, JSON.stringify(stored(data, 'dynamo')));
+    assert.equal(stored(data, 'dynamo').filter((l) => String(l.id).startsWith('pulsar:approve:')).length, 0, JSON.stringify(stored(data, 'dynamo')));
     assert.equal(stored(data, 'voice').some((l) => l.id === 'pulsar:lead:W14:voice'), false);
     // Claims are blocked while a pass awaits Dynamo.
     const blocked = await post('/pulsar/claim', keys.forge, { answer: 'x' });
     assert.equal(blocked.status, 409);
-    assert.equal((await post('/pulsar/approve', keys.voice, { approve: true })).status, 403);
-    const ok = await post('/pulsar/approve', keys.dynamo, { approve: true, transferId: pt.id });
+    assert.equal((await post('/pulsar/approve', keys.voice, { approve: true })).status, 410);
+    mcpMode.fail = false;
+    const ok = await post('/pulsar/approve/retry', keys.forge, {});
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(ok.body.holder.seat, 'voice');
     await sleep(400);
@@ -396,7 +423,7 @@ test('HTTP: brute-force cap refuses the correct answer after 3 misses; non-table
     assert.equal(outsider.status, 403, JSON.stringify(outsider.body));
     const win = await post('/pulsar/claim', keys.voice, { answer });
     assert.equal(win.status, 200, JSON.stringify(win.body));
-    assert.equal(win.body.pendingTransfer.to, 'voice');
+    assert.equal(win.body.holder.seat, 'voice', 'mock PASS approves the solve programmatically');
   });
 });
 

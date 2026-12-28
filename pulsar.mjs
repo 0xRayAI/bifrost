@@ -585,12 +585,37 @@ export function conferPulsar(state, { verdict, now = Date.now(), currentWave = n
   return { ok: true, status: 200, state: next };
 }
 
+
+/** Compact Dynamo MCP governance proof stored on dynamo_approve / dynamo_veto receipts. Scalars only. */
+function compactGovernance(g) {
+  if (!g || typeof g !== 'object' || Array.isArray(g)) return null;
+  const out = {};
+  if (typeof g.governanceIsotopeId === 'string' && g.governanceIsotopeId) out.governanceIsotopeId = g.governanceIsotopeId.slice(0, 120);
+  if (typeof g.recommendation === 'string' && g.recommendation) out.recommendation = g.recommendation.slice(0, 40);
+  if (typeof g.confidence === 'number' && Number.isFinite(g.confidence)) out.confidence = g.confidence;
+  if (typeof g.resonanceScore === 'number' && Number.isFinite(g.resonanceScore)) out.resonanceScore = g.resonanceScore;
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * Fail-closed note: the external Dynamo MCP could not decide a pending transfer.
+ * The transfer stays pending_dynamo; nothing is approved, vetoed, or applied directly.
+ */
+export function noteDynamoError(state, { transferId = '', error = '', status = null, now = Date.now() } = {}) {
+  const next = clone(state);
+  const pending = pendingOf(next);
+  if (!pending || (transferId && String(transferId) !== pending.id)) return next;
+  const code = Number.isInteger(status) ? status : null;
+  note(next, { kind: 'dynamo_error', transferId: pending.id, seat: pending.to, wave: pending.wave, error: String(error || 'dynamo mcp error').slice(0, 200), status: code, at: iso(now) });
+  return next;
+}
+
 /**
  * Blaze 2026-12-28: Dynamo's external vote decides every pending Pulsar transfer (Blastr Run win or pass).
  * approve true: holder = pending.to, pending cleared, hidden algorithm rotated for the next Blastr Run.
  * approve false: holder unchanged, veto recorded; a rejected race win rotates the algorithm and opens a fresh Blastr Run.
  */
-export function approvePulsarTransfer(state, { approve, transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', seed, riddle, generator } = {}) {
+export function approvePulsarTransfer(state, { approve, transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', governance = null, seed, riddle, generator } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   if (typeof approve !== 'boolean') return { ok: false, status: 400, error: 'approve must be true or false', state: next };
@@ -602,7 +627,8 @@ export function approvePulsarTransfer(state, { approve, transferId = '', reason 
   if (want && want !== pending.id) return { ok: false, status: 409, error: 'transfer id mismatch', state: next };
   const why = String(reason || '').trim().slice(0, 200) || null;
   const kind = pending.kind === 'pass' ? 'pass' : 'race';
-  const base = { transferId: pending.id, kind, seat: pending.to, from: pending.from || null, wave: pending.wave, raceId: pending.raceId || null, by: by || 'dynamo', reason: why, at: iso(now) };
+  const proof = compactGovernance(governance);
+  const base = { transferId: pending.id, kind, seat: pending.to, from: pending.from || null, wave: pending.wave, raceId: pending.raceId || null, by: by || 'dynamo', reason: why, at: iso(now), ...(proof ? { governance: proof } : {}) };
   next.pendingTransfer = null;
   if (approve) {
     give(next, pending.to, pending.wave, now);
