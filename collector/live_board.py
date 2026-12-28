@@ -338,6 +338,45 @@ def _merge_comment_packet(current, pk):
     return current
 
 
+def _clear_dist(st):
+    st.pop("dist_hold_t", None)
+    st.pop("_dist_pass", None)
+
+
+def _dist_comment(st, e, t, who, is_owner, meta, pk, change):
+    """#202: latest trusted engineering receipt. A PASS that waits only on the owner's distribution gate
+    removes the issue from wave work; it does not close it or set the board hold."""
+    roles = live_packet.raci_roles(pk.get("raci"))
+    r = _packet_r(pk) or _norm_packet_seat(pk.get("next owner"))
+    a = _norm_packet_seat(roles.get("A"))
+    owner = is_owner and who in ({"blaze", "lead", _configured_owner()} - {""})
+    allowed = {s for s in (r, a, "critic") if s}
+    if not (is_owner or owner or not r or who in allowed):
+        return
+    d = meta.get("dist") if isinstance(meta.get("dist"), dict) else {}
+    if (d.get("go") and owner) or d.get("release"):
+        _clear_dist(st)
+        return
+    verdict = d.get("verdict")
+    if verdict == "fail":
+        _clear_dist(st)
+        return
+    if verdict == "pass":
+        st["_dist_pass"] = True
+        if d.get("hold"):
+            st["dist_hold_t"] = t
+        else:
+            st.pop("dist_hold_t", None)     # the latest receipt no longer waits on distribution
+        return
+    if d.get("hold"):
+        if st.get("_dist_pass"):
+            st["dist_hold_t"] = t
+        return
+    mentioned = card_owner.mentioned_seats(e) if e.get("mentions") else []
+    if change or d.get("work") or (who == r and meta.get("interim")) or (r and who != r and r in mentioned):
+        _clear_dist(st)
+
+
 def issue_reply_states(evs, sha_num=None):
     """Per issue: the responsible seat's reply after its latest assignment or ask.
     -> {key: {"reply": {seat, t, id} | None, "handoff_t": ms, "r": seat}}."""
@@ -362,6 +401,7 @@ def issue_reply_states(evs, sha_num=None):
             continue
         pk = st["packet"]
         if kind in ("issue_assigned", "issue_reopen"):
+            _clear_dist(st)
             if st["reply"]:
                 st["ask_t"] = t
             st["issue_ask_t"] = t
@@ -390,6 +430,7 @@ def issue_reply_states(evs, sha_num=None):
             or (bool(change.get("next owner")) and after_next != before_next and fleet_from(after_next) and after_next != after_r)
         )
         if reassigned:
+            _clear_dist(st)
             if st["reply"]:
                 st["ask_t"] = t
             st["issue_ask_t"] = t
@@ -397,6 +438,7 @@ def issue_reply_states(evs, sha_num=None):
             st["reply"] = None
             st["handoff_t"] = t
             continue
+        _dist_comment(st, e, t, who, is_owner, meta, pk, change)
         if after_r and who == after_r:
             st["reply"] = {"seat": after_r, "t": t, "id": str(e.get("id") or "")}
             if meta.get("interim"):
@@ -417,6 +459,7 @@ def issue_reply_states(evs, sha_num=None):
     for st in states.values():
         pk = st.pop("packet")
         st.pop("start", None)
+        st.pop("_dist_pass", None)
         st["r"] = _packet_r(pk) or _norm_packet_seat(pk.get("next owner"))
     return states
 
@@ -1296,6 +1339,8 @@ def model(extra_events=None, now=None, prompts=None, held=None):
                 c["issue_ask_t"] = rs["issue_ask_t"]
             if rs.get("delivered_t"):
                 c["delivered_t"] = rs["delivered_t"]
+            if rs.get("dist_hold_t") and not closed:
+                c["dist_hold_t"] = rs["dist_hold_t"]
         close_id = str(c.pop("_close_id", "") or "")
         transitions.extend(_card_transitions(c, beats, by_id, merged, explicit_close, close_id))
         if display_drop:

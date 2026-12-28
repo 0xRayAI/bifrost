@@ -897,9 +897,29 @@ export function backlogSkipReason(card, opts = {}) {
   const key = keyOfCard(card);
   if (tripped && key && (typeof tripped.has === 'function' ? tripped.has(key) : Array.isArray(tripped) && tripped.includes(key))) return 'needs_human';
   if (deferredBacklog(card, opts)) return 'deferred';
+  if (distributionHeld(card)) return 'dist_hold';
   if (handoffPending(card)) return 'handoff';
   if (deliveredRequest(card, opts)) return 'delivered';
   return '';
+}
+
+/**
+ * #202: an open issue whose latest trusted engineering receipts PASS and wait only on the owner's distribution gate.
+ * Held for wave liveness only: the issue stays open and nothing is published. The collector clears dist_hold_t when
+ * a later receipt fails, the owner gives Dist GO, or new work is asked. A Dist HOLD receipt may itself mention R,
+ * so issue_ask_t does not override it.
+ */
+export function distributionHeld(card) {
+  if (!card || typeof card !== 'object' || card.kind === 'pr' || card.head) return false;
+  if (card.kind && card.kind !== 'issue') return false;
+  const held = Number(card.dist_hold_t) || 0;
+  if (!held) return false;
+  for (const b of Array.isArray(card.beats) ? card.beats : []) {
+    if (!b) continue;
+    const what = String(b.what || '').toLowerCase();
+    if ((what === 'reopened' || what === 'pushed') && (Number(b.t) || 0) > held) return false;
+  }
+  return true;
 }
 
 /**

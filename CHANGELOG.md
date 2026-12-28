@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An open issue whose latest trusted engineering receipts PASS and say Dist HOLD no longer keeps a wave active or gets picked as wave work. The wave ends, Critic gets the normal confer line, and the next wave takes actionable backlog. The GitHub issue stays open and nothing is published. #202
 - Delivered non-code requests leave their wave without a formatted ## Packet handoff, while the GitHub issue stays open. A held wave with no card progress for the tripwire window escalates once to Critic. A receipt that reports a hold no longer resolves a card because it mentions an earlier fix. #200
 
 ## 1.1.0 — 2026-12-17
