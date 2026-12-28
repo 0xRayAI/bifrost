@@ -760,11 +760,24 @@ footer a { color: var(--foot); }
   var L = window.LiveMesh;
   var box = document.getElementById('earpiece');
   if (!box || !L || typeof L.earpieceView !== 'function' || typeof L.earpieceStep !== 'function') return;
-  var decay = 0, stepTimer = 0, pollTimer = 0;
+  var decay = 0, stepTimer = 0, pollTimer = 0, replayTimer = 0;
   var latest = null;
   var clockSkew = 0;
   var metaEl = null, barsEl = null, labelEl = null;
   var reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  var replayEvents = [];
+  var replayLoaded = false;
+  var replayLoading = false;
+  var replayFetchedAt = 0;
+  var replayFailed = false;
+  var replayNewest = -Infinity;
+  var replayLoadedDays = {};
+  var replayLoadedToday = '';
+  var REPLAY_HISTORY_TTL_MS = 15000;
+  var REPLAY_HISTORY_AHEAD_MS = 5000;
+  var REPLAY_HISTORY_RETRY_MS = 3000;
+  var replayKey = '';
+  var inReplay = false;
   function clearTimers() {
     if (decay) { clearTimeout(decay); decay = 0; }
     if (stepTimer) { clearTimeout(stepTimer); stepTimer = 0; }
@@ -785,10 +798,18 @@ footer a { color: var(--foot); }
     if (text != null) el.textContent = text;
     return el;
   }
+  function playhead() {
+    if (typeof window.bifrostReplayPlayhead !== 'function') return null;
+    var t = window.bifrostReplayPlayhead();
+    return typeof t === 'number' && isFinite(t) ? t : null;
+  }
   function paintStep() {
     if (!latest || document.hidden) return;
-    var step = L.earpieceStep(latest, Date.now() + clockSkew);
-    if (!step || !step.active) { hide(); schedulePoll(false); return; }
+    var t = inReplay ? playhead() : (Date.now() + clockSkew);
+    if (inReplay && t == null) { leaveReplay(); return; }
+    var fresh = inReplay ? (L.EARPIECE_REPLAY_GAP_MS || 180000) : undefined;
+    var step = L.earpieceStep(latest, t, fresh);
+    if (!step || !step.active) { hide(); if (!inReplay) schedulePoll(false); return; }
     box.style.setProperty('--earpiece-beat-ms', Math.round(step.beatMs) + 'ms');
     if (labelEl) labelEl.className = 'earpiece-label' + (reduced ? '' : ' pulse');
     var bits = [];
@@ -807,7 +828,7 @@ footer a { color: var(--foot); }
       }
     }
     if (stepTimer) clearTimeout(stepTimer);
-    stepTimer = setTimeout(paintStep, Math.max(30, Math.round(step.nextStepMs)));
+    stepTimer = setTimeout(paintStep, inReplay ? 80 : Math.max(30, Math.round(step.nextStepMs)));
   }
   function render(view) {
     latest = view;
@@ -839,7 +860,7 @@ footer a { color: var(--foot); }
     }
     box.hidden = false;
     if (decay) clearTimeout(decay);
-    decay = setTimeout(function () { hide(); schedulePoll(false); }, view.remainMs || 0);
+    if (!inReplay) decay = setTimeout(function () { hide(); schedulePoll(false); }, view.remainMs || 0);
     paintStep();
   }
   function schedulePoll(playing) {
@@ -848,25 +869,135 @@ footer a { color: var(--foot); }
     var ms = playing ? (L.EARPIECE_PLAY_POLL_MS || 5000) : (L.EARPIECE_POLL_MS || 15000);
     pollTimer = setTimeout(pollEarpiece, ms);
   }
+  function chicagoDay(ms) {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+    } catch (e) {
+      return new Date(ms).toISOString().slice(0, 10);
+    }
+  }
+  function loadReplayHistory(t) {
+    if (replayLoading || typeof fetch !== 'function') return;
+    replayLoading = true;
+    var days = {};
+    var today = chicagoDay(Date.now());
+    days[chicagoDay(t)] = 1;
+    days[chicagoDay(t - 36 * 3600 * 1000)] = 1;
+    days[today] = 1;
+    var list = Object.keys(days);
+    Promise.all(list.map(function (day) {
+      return fetch('/history?date=' + encodeURIComponent(day), { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw new Error('history ' + r.status);
+        return r.json();
+      }).then(function (b) {
+        if (!b || !Array.isArray(b.events)) throw new Error('invalid history');
+        return b.events;
+      });
+    })).then(function (groups) {
+      var out = [];
+      groups.forEach(function (g) { out = out.concat(g); });
+      replayEvents = out.filter(function (e) { return e && e.kind === 'earpiece_clock'; });
+      replayNewest = -Infinity;
+      replayEvents.forEach(function (e) {
+        var at = Date.parse(e.updatedAt || e.t_ct || '');
+        if (isFinite(at) && at > replayNewest) replayNewest = at;
+      });
+      replayLoadedDays = days;
+      replayLoadedToday = today;
+      replayLoaded = true;
+      replayFailed = false;
+      replayFetchedAt = Date.now();
+      replayLoading = false;
+    }).catch(function () {
+      // Keep the last successful events, but retry on a later watcher tick.
+      replayLoaded = false;
+      replayFailed = true;
+      replayFetchedAt = Date.now();
+      replayLoading = false;
+    });
+  }
+  function refreshReplayHistory(t) {
+    if (replayLoading) return;
+    var now = Date.now();
+    var age = now - replayFetchedAt;
+    if (!replayLoaded) {
+      if (!replayFailed || age >= REPLAY_HISTORY_RETRY_MS || age < 0) loadReplayHistory(t);
+      return;
+    }
+    var today = chicagoDay(now);
+    var day = chicagoDay(t);
+    if (!replayLoadedDays[day] || age < 0) { loadReplayHistory(t); return; }
+    // The replay watcher runs every 80 ms, so throttle refreshes of the full history payloads.
+    if (day !== today && day !== replayLoadedToday) return;
+    if (age >= REPLAY_HISTORY_TTL_MS || (t > replayNewest && age >= REPLAY_HISTORY_AHEAD_MS)) loadReplayHistory(t);
+  }
+  function paintReplay(t) {
+    refreshReplayHistory(t);
+    var picked = L.earpieceReplayState ? L.earpieceReplayState(replayEvents, t) : null;
+    if (!picked) {
+      if (!box.hidden || latest) hide();
+      replayKey = '';
+      return;
+    }
+    var key = String(picked.at) + ':' + (picked.state.tick || '') + ':' + (picked.state.updatedAt || '');
+    var view = L.earpieceView(picked, t, L.EARPIECE_REPLAY_GAP_MS || 180000);
+    if (!view) {
+      if (!box.hidden || latest) hide();
+      replayKey = '';
+      return;
+    }
+    if (key !== replayKey || box.hidden) {
+      replayKey = key;
+      render(view);
+    }
+  }
+  function leaveReplay() {
+    inReplay = false;
+    replayKey = '';
+    if (replayTimer) { clearTimeout(replayTimer); replayTimer = 0; }
+    hide();
+    pollEarpiece();
+  }
+  function watchReplay() {
+    if (replayTimer) { clearTimeout(replayTimer); replayTimer = 0; }
+    if (document.hidden) return;
+    var t = playhead();
+    if (t != null) {
+      if (!inReplay) {
+        inReplay = true;
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+        if (decay) { clearTimeout(decay); decay = 0; }
+      }
+      paintReplay(t);
+      replayTimer = setTimeout(watchReplay, 80);
+      return;
+    }
+    if (inReplay) { leaveReplay(); }
+    replayTimer = setTimeout(watchReplay, 200);
+  }
   function pollEarpiece() {
     var srvNow = 0;
     if (document.hidden) { hide(); return; }
+    if (playhead() != null) { schedulePoll(false); return; }
     fetch('/clock', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
       srvNow = L.earpieceServerNow(r.headers.get('Date'), Date.now());
       clockSkew = (srvNow || Date.now()) - Date.now();
       return r.ok ? r.json() : null;
     }).then(function (d) {
       if (document.hidden) { hide(); return; }
+      if (playhead() != null || inReplay) return;
       var view = d ? L.earpieceView(d, srvNow || Date.now()) : null;
       if (!view) { hide(); schedulePoll(false); }
       else { render(view); schedulePoll(true); }
-    }).catch(function () { hide(); schedulePoll(false); });
+    }).catch(function () { if (playhead() == null && !inReplay) { hide(); schedulePoll(false); } });
   }
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) hide();
+    else if (playhead() != null) watchReplay();
     else pollEarpiece();
   });
   pollEarpiece();
+  watchReplay();
 })();
 </script>
 
@@ -2211,6 +2342,18 @@ footer a { color: var(--foot); }
     foldSum('activitySum', String(ul.children.length));
   }
 
+
+  // Replay playhead for the Earpiece strip (#231). null means the board is live.
+  // Manual replay, the opening burst, and a paused scrub use state.t. The ambient Replay loop has its own clock.
+  window.bifrostReplayPlayhead = function () {
+    if (!state.live) return state.t;
+    if (ambient && ambientOn) {
+      var k = (performance.now() - ambient.start) / AMBIENT_MS;
+      if (k >= 0 && k < 1) return ambient.from + k * (ambient.end - ambient.from);
+    }
+    return null;
+  };
+
   function goLive() { endReplay(); state.live = true; setTimeout(playFresh, 0); playing = false; releaseLive = false; state.t = Date.now(); lastText = 0; }
   function rewindTo(t) { endReplay(); state.live = false; flashes = []; state.t = t; lastText = 0; }
 
@@ -2448,7 +2591,7 @@ footer a { color: var(--foot); }
         if (lab) lab.textContent = 'History · ' + day;
         var ul = $('log'); if (!ul) return;
         ul.textContent = '';
-        var events = b.events || [];
+        var events = (b.events || []).filter(function (e) { return !e || e.kind !== 'earpiece_clock'; });
         if (!events.length) { ul.appendChild(wbEl('li', '', 'No events this day')); return; }
         events.slice().sort(function (a, b) { return (Date.parse(b.t_ct) || 0) - (Date.parse(a.t_ct) || 0); }).forEach(function (e) {
           appendLogRow(ul, e);

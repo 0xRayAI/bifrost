@@ -230,7 +230,7 @@ test('POST /clock returns 413 over 4096 bytes (Content-Length and chunked)', asy
   } finally { await stop(srv); }
 });
 
-test('ring caps at 32, sinceTick filters, and clock ticks write no inbox, wake, or disk', async () => {
+test('ring caps at 32, sinceTick filters, and clock ticks write no inbox or wake', async () => {
   const hits = [];
   const hook = http.createServer((req, res) => { hits.push(req.url); res.writeHead(200); res.end('ok'); });
   await new Promise(r => hook.listen(0, '127.0.0.1', r));
@@ -257,7 +257,13 @@ test('ring caps at 32, sinceTick filters, and clock ticks write no inbox, wake, 
     assert.equal((await fetch(srv.base + '/clock?sinceTick=abc')).status, 400);
     await new Promise(r => setTimeout(r, 500));
     assert.deepEqual(hits, [], 'no webhook wakes from clock ticks');
-    assert.deepEqual(snapshot(srv.data), before, 'no disk writes from clock ticks');
+    // #231: accepted beats append compact earpiece_clock rows to the events archive for Replay.
+    // They still must not write the clock itself, inbox lines, or any other disk state.
+    const after = snapshot(srv.data);
+    for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (before[name] === after[name]) continue;
+      assert.match(name, /^archive\/\d{4}-\d{2}-\d{2}\/events\.jsonl$/, 'unexpected disk write: ' + name);
+    }
     assert.ok(!fs.existsSync(path.join(srv.data, 'live', 'clock.json')));
   } finally {
     await stop(srv);
