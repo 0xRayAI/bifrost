@@ -609,9 +609,11 @@ footer a { color: var(--foot); }
 .earpiece-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; }
 .earpiece-bars i { display: block; width: 3px; border-radius: 1px; background: var(--spectrum-edge); min-height: 2px; }
 .earpiece a { color: var(--badge-held-fg); }
+.earpiece-bars.beat i { animation: earpiece-beat var(--earpiece-beat, 500ms) ease-in-out infinite alternate; transform-origin: bottom; }
+@keyframes earpiece-beat { from { transform: scaleY(1); } to { transform: scaleY(.45); } }
 .earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label { animation: earpiece-flash .45s ease-out 1; }
 @keyframes earpiece-flash { from { filter: brightness(1.8); } to { filter: none; } }
-@media (prefers-reduced-motion: reduce) { .earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label, .earpiece-bars.beat i { animation: none; } }
 </style>
 </head>
 <body>
@@ -779,8 +781,9 @@ footer a { color: var(--foot); }
     if (view.drop) bits.push('drop');
     box.appendChild(span('earpiece-meta', bits.join(' · ')));
     if (view.accents.length) {
-      var bars = span('earpiece-bars', null);
+      var bars = span('earpiece-bars' + (view.beatMs ? ' beat' : ''), null);
       bars.setAttribute('aria-hidden', 'true');
+      if (view.beatMs) bars.style.setProperty('--earpiece-beat', view.beatMs + 'ms');
       for (var i = 0; i < view.accents.length; i++) {
         var bar = document.createElement('i');
         bar.style.height = Math.max(2, Math.round(view.accents[i] * 16)) + 'px';
@@ -801,10 +804,12 @@ footer a { color: var(--foot); }
     decay = setTimeout(hide, view.remainMs || 0);
   }
   function pollEarpiece() {
+    var srvNow = 0;
     fetch('/clock', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
+      srvNow = L.earpieceServerNow(r.headers.get('Date'), Date.now());
       return r.ok ? r.json() : null;
     }).then(function (d) {
-      var view = d ? L.earpieceView(d, Date.now()) : null;
+      var view = d ? L.earpieceView(d, srvNow || Date.now()) : null;
       if (!view) hide();
       else render(view);
     }).catch(function () { hide(); });

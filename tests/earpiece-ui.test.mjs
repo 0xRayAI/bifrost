@@ -166,9 +166,33 @@ test('earpieceView shows a fresh playing beat and hides stale or stopped ones', 
   assert.deepEqual(view.accents, [0.2, 1, 0.5]);
   assert.equal(view.kick, true);
   assert.equal(L.earpieceView({ state: { ...fresh.state, playing: false } }, now), null);
-  assert.equal(L.earpieceView({ state: { ...fresh.state, updatedAt: '2026-12-28T11:59:40.000Z' } }, now), null);
+  assert.equal(L.earpieceView({ state: { ...fresh.state, updatedAt: '2026-12-28T11:59:30.000Z' } }, now), null);
   assert.equal(L.earpieceHref('javascript:alert(1)'), '');
   assert.equal(L.earpieceHref('https://evil.example/watch?v=mh4AQkw4Jjc'), '');
   const unsafe = L.earpieceView({ state: { ...fresh.state, youtubeUrl: 'javascript:alert(1)' } }, now);
   assert.equal(unsafe.href, '');
+});
+
+test('a steady beat stream never hides between polls, and age uses the server clock', async () => {
+  const live = fs.readFileSync(path.join(APP, 'public', 'live.js'), 'utf8');
+  const box = {};
+  new Function('globalThis', live)(box);
+  const L = box.LiveMesh;
+  assert.ok(L.EARPIECE_FRESH_MS > L.EARPIECE_POLL_MS, 'freshness window must outlast the poll interval');
+  assert.ok(L.EARPIECE_FRESH_MS >= L.EARPIECE_POLL_MS + 5000, 'freshness window needs >= 5s slack over the poll');
+  const posted = Date.parse('2026-12-28T12:00:00.000Z');
+  const state = { playing: true, updatedAt: '2026-12-28T12:00:00.000Z', bpm: 120, meter: '4/4', bar: 1, beat: 1, section: 'verse' };
+  // A beat sampled just after a poll is still shown when the next poll lands.
+  const view = L.earpieceView({ state }, posted + L.EARPIECE_POLL_MS);
+  assert.ok(view, 'beat must still show at the next poll');
+  assert.ok(view.remainMs > 0 && view.remainMs >= L.EARPIECE_FRESH_MS - L.EARPIECE_POLL_MS);
+  assert.equal(view.beatMs, 500, 'bars pulse at 60/bpm between polls');
+  // A viewer whose clock is 60s fast still sees a fresh beat: the page measures against the server Date header.
+  const skewedClient = posted + 60000;
+  const srvNow = L.earpieceServerNow('Mon, 28 Dec 2026 12:00:02 GMT', skewedClient);
+  assert.equal(srvNow, posted + 2000);
+  assert.ok(L.earpieceView({ state }, srvNow));
+  assert.equal(L.earpieceView({ state }, skewedClient), null);
+  assert.equal(L.earpieceServerNow('', 123), 123);
+  assert.equal(L.earpieceServerNow('garbage', 123), 123);
 });

@@ -542,12 +542,19 @@
 
 
   /* Earpiece pulse (xray#607 Pass 2). Pure view of GET /clock. No DOM, no timers. */
-  var EARPIECE_FRESH_MS = 10000;
+  // The freshness window is the poll interval plus slack, so a steady beat stream never
+  // hides between polls (Critic Strict FIX on #213). Age is measured against the server
+  // clock (the GET /clock Date header) when the page passes it, not the viewer's clock.
   var EARPIECE_POLL_MS = 15000;
+  var EARPIECE_FRESH_MS = EARPIECE_POLL_MS + 5000;
   var EARPIECE_YT = /^https:\/\/youtu\.be\/[A-Za-z0-9_-]{11}$/;
   function earpieceHref(url) {
     if (typeof url !== 'string' || url.length > 128) return '';
     return EARPIECE_YT.test(url) ? url : '';
+  }
+  function earpieceServerNow(dateHeader, clientNowMs) {
+    var at = Date.parse(dateHeader || '');
+    return isFinite(at) ? at : clientNowMs;
   }
   function earpieceView(payload, nowMs) {
     var state = payload && payload.state;
@@ -566,6 +573,8 @@
       accents.push(n);
     }
     var href = earpieceHref(state.youtubeUrl);
+    var bpm = Number(state.bpm);
+    var beatMs = isFinite(bpm) && bpm >= 20 && bpm <= 300 ? Math.round(60000 / bpm) : 0;
     var title = typeof state.title === 'string' ? state.title.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 80) : '';
     if (href && !title) title = 'Now playing';
     return {
@@ -580,6 +589,7 @@
       drop: state.drop === true,
       href: href,
       title: href ? title : '',
+      beatMs: beatMs,
       remainMs: Math.max(0, EARPIECE_FRESH_MS - Math.max(0, age))
     };
   }
@@ -599,6 +609,6 @@
     activityDetail: activityDetail,
     GLYPH: GLYPH, MARK_PATH: MARK_PATH, activeSeats: activeSeats, recentItems: recentItems, BOT_IMAGES: BOT_IMAGES, BLACKOUT_UNTIL: BLACKOUT_UNTIL,
     countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow,
-    earpieceView: earpieceView, earpieceHref: earpieceHref, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS
+    earpieceView: earpieceView, earpieceHref: earpieceHref, earpieceServerNow: earpieceServerNow, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
