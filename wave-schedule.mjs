@@ -861,7 +861,7 @@ export function waveNumber(id) {
 }
 
 const GATED_LABEL = /^(on-hold|hold|dist[ -]?hold|owner[ -]?gated|owner[ -]?gate|needs[ -]?owner|needs[ -]?human|blocked|parked|waiting|icebox)$/i;
-const GATED_TEXT = /\b(dist hold|hold|owner[- ]gated|needs[-_ ]human)\b/i;
+const GATED_TEXT = /\b(dist hold|owner[- ]gated|needs[-_ ]human)\b/i;
 
 function labelList(card) {
   const out = [];
