@@ -1,5 +1,6 @@
 """Packet fields from an issue / PR body, captured in the existing feed pass (the body itself is never stored).
 Holds: a Held: comment, or a GitHub label in GITHUB_HOLD_LABEL (default on-hold).
+A PASS receipt with Dist HOLD only takes the card out of wave work (dist_hold_t); the card stays open.
 NO_NUDGE_REPOS (unset means none) stay on the board and are never nudged.
 
 A packet is goal, constraints, path, acceptance, evidence, next owner, escalate, and raci.
@@ -418,6 +419,100 @@ _NOT_DELIVERED = re.compile(
     r"(?:delivered|posted|shared|published|answered|provided)\b|\bacceptance\s+(?:is\s+)?not\s+met\b", re.I)
 
 
+# #202: distribution-gate receipts. Only flags are stored, never the comment body.
+_DIST_HOLD = re.compile(r"\bdist(?:ribution)?[ _-]?hold\b", re.I)
+_DIST_GO = re.compile(r"\bdist(?:ribution)?[ _-]?go\b", re.I)
+_DIST_PREFIX_NEG = re.compile(
+    r"(?:\b(?:not|no|never|without|if|unless|until|whether|was|were|previous|previously|earlier|former)"
+    r"\s+(?:(?:a|an|on|in|under|the|yet|still)\s+)*)$", re.I)
+_DIST_LIFTED = re.compile(
+    r"^\s*(?:(?:is|was|has been|now)\s+)*(?:lifted|cleared|released|removed|ended|over|false|no longer)\b", re.I)
+_RECEIPT_FAIL = re.compile(
+    r"\b(?:FAIL(?:ED|S)?|FIX)\b|\b(?i:changes requested|not\s+(?:yet\s+)?pass(?:ed)?|no\s+pass)\b")
+_RECEIPT_PASS = re.compile(r"\bPASS(?:ED)?\b")
+_RECEIPT_WORD = re.compile(r"\b(?:receipt|review|verdict|round\s*\d+|strict|wear(?:-test)?|hotpack)\b", re.I)
+_REMAINING_WORK = re.compile(
+    r"\bPASS(?:ED)?\s+with\s+(?:[1-9]\d*|new|some|several)\b"
+    r"|\b(?i:(?:engineering|code|work|testing|fixes?)\s+(?:still\s+)?(?:remains?|remaining|owed|pending))\b"
+    r"|\bPASS(?:ED)?\s+(?i:pending|expected|required|needed)\b|\b(?i:will|should|must|expect(?:ed)? to)\s+PASS\b")
+
+
+def _dist_matches(pattern, text):
+    """(affirmed, lifted) for a distribution marker in a sentence."""
+    affirmed = lifted = False
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n", text):
+        for m in pattern.finditer(sentence):
+            before = sentence[:m.start()]
+            after = sentence[m.end():]
+            if _DIST_LIFTED.search(after):
+                lifted = True
+                continue
+            if _DIST_PREFIX_NEG.search(before):
+                continue
+            if sentence.rstrip().endswith("?"):
+                continue
+            affirmed = True
+    return affirmed, lifted
+
+
+def distribution_metadata(visible):
+    """Flags from the receipt summary. Quoted, fenced and tabular text never declares a distribution gate."""
+    lines = [ln for ln in str(visible or "").splitlines() if not ln.lstrip().startswith("|")]
+    text = "\n".join(lines).replace("**", "").replace("__", "").replace(chr(96), "").strip()
+    if not text:
+        return {}
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    summary = paragraphs[0] if paragraphs else ""
+    if len(paragraphs) > 1 and summary.startswith("#") and "\n" not in summary:
+        summary += "\n" + paragraphs[1]
+    # A later standalone gate line is also a declaration.
+    extra = []
+    for ln in lines:
+        s = ln.strip().replace("**", "").replace("__", "").replace(chr(96), "")
+        s = re.sub(r"^[-*]\s+", "", s)
+        if re.fullmatch(r"(?:(?:verdict|distribution|dist(?:ribution)?\s+gate)\s*:\s*)?"
+                        r"(?:PASS(?:ED)?|FAIL(?:ED)?|FIX|dist(?:ribution)?[ _-]?(?:hold|go))"
+                        r"(?:\s+stands)?[.!]?", s, re.I):
+            extra.append(s)
+        elif re.match(r"^(?:[-*]\s*)?verdict\s*:", ln.strip().replace("**", ""), re.I):
+            extra.append(s)
+    summary = "\n".join([summary] + [x for x in dict.fromkeys(extra) if x not in summary])
+
+    out = {}
+    hold, lifted = _dist_matches(_DIST_HOLD, summary)
+    fail_text = re.sub(r"\b(?:0|no|zero)\s+(?:FAIL(?:ED|S)?|FIX(?:ES)?)\b", " ", summary, flags=re.I)
+    failed = bool(_RECEIPT_FAIL.search(fail_text))
+    passed = bool(_RECEIPT_PASS.search(summary)) and not failed and not _REMAINING_WORK.search(summary)
+    receipt = bool(_RECEIPT_WORD.search(summary)) or bool(re.match(
+        r"^\s*(?:#+\s*)?(?:PASS(?:ED)?|FAIL(?:ED)?|FIX)\b", summary))
+
+    if receipt and (failed or _REMAINING_WORK.search(summary)):
+        out["verdict"] = "fail"
+    elif receipt and passed:
+        out["verdict"] = "pass"
+
+    standalone_hold = bool(re.match(r"^\s*(?:[-*]\s*)?dist(?:ribution)?[ _-]?hold\b", summary, re.I))
+    if hold and (out.get("verdict") or standalone_hold or receipt):
+        out["hold"] = True
+    if lifted:
+        out["release"] = True
+
+    # Only a direct declaration grants distribution. "waits on Blaze's Dist GO" does not.
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n", summary):
+        s = re.sub(r"^\s*(?:[-*]\s*)?(?:@[\w.\[\]-]+[,:]?\s*)+", "", sentence).strip()
+        s = re.sub(r"^[-*]\s+", "", s)
+        m = _DIST_GO.match(s)
+        if m and not s.endswith("?"):
+            out["go"] = True
+
+    # A direct request for more work returns the card to the wave.
+    if re.search(r"\b(?:please|could you|can you|need you to|needs? (?:another|more|a new))\b", summary, re.I) \
+            or re.match(r"^\s*(?:resume|resuming|reopen(?:ing)?|start(?:ing)?|started|working on|another round|new round)\b",
+                        summary, re.I):
+        out["work"] = True
+    return out
+
+
 def comment_metadata(body):
     """Sanitized metadata kept from an issue comment. The body itself is never stored."""
     meta = {"v": 1}
@@ -437,4 +532,7 @@ def comment_metadata(body):
     if visible and not _NOT_DELIVERED.search(visible):
         if (_DELIVERED_WORD.search(visible) and _NO_WORK_OWED.search(visible)) or _ACCEPTANCE_MET.search(visible):
             meta["delivered"] = True
+    dist = distribution_metadata(visible)
+    if dist:
+        meta["dist"] = dist
     return meta

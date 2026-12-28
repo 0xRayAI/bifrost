@@ -1729,6 +1729,10 @@ class RepoCollector:
             back = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
             cur = min(cur, back) if cur else cur
             self.st["etags"].pop("comments", None)
+        if not self.st["bf"].get("comments:disthold202"):   # one-time: read distribution-gate receipts (#202)
+            back = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cur = min(cur, back) if cur else cur
+            self.st["etags"].pop("comments", None)
         newest = self.st["cur"].get("comments")
         for cm in self.paged(c, f"/repos/{self.repo}/issues/comments", {"sort": "updated", "direction": "desc"},
                              "comments", stop=lambda x: gh_before(x.get("updated_at"), cur)):
@@ -1773,6 +1777,7 @@ class RepoCollector:
         if getattr(self, "_paged_status", None) in ("done", "not_modified"):
             self.st["bf"]["comments:packets193"] = True
             self.st["bf"]["comments:delivered200"] = True
+            self.st["bf"]["comments:disthold202"] = True
         for n, v in self.st["reviewer"].items():   # latest verdict per PR, stable id
             word = v["result"] or v["verdict"]
             kind = {"PASS": "critic_pass", "FIX": "critic_fail", "FAIL": "critic_fail", "HOLD": "critic_fail"}.get(word, "critic_recheck")
