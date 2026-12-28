@@ -57,6 +57,13 @@
         "sound"
       ]
     },
+    "video": {
+      "login": null,
+      "aliases": [
+        "Video",
+        "video"
+      ]
+    },
     "mill": {
       "login": null,
       "aliases": [
@@ -222,6 +229,12 @@
         "@sound"
       ],
       "reason": "ask for sound"
+    },
+    "video": {
+      "needles": [
+        "@video"
+      ],
+      "reason": "ask for video"
     },
     "magnet": {
       "needles": [
