@@ -26,26 +26,28 @@ const card = (number, extra = {}) => ({
 
 // ---- pure ----
 
-test('recoverPulsar assigns only when a wave exists and nobody holds; lockouts and a held pulsar are respected', () => {
+test('recoverPulsar opens a riddle race only when a wave exists and nobody holds (#208)', () => {
   const base = { ...emptyPulsar(), table: { voice: { score: 3, failStreak: 0, lastHeldAt: 1, lockedUntilMs: null } } };
   const idle = recoverPulsar(base, { currentWave: null, prefer: 'forge' });
   assert.equal(idle.changed, false);
   assert.equal(idle.state.holder, null);
+  assert.equal(idle.state.race, null);
   const got = recoverPulsar(base, { currentWave: 'W6', prefer: 'forge', now: 1000 });
   assert.equal(got.changed, true);
-  assert.equal(got.state.holder.seat, 'forge', 'preferred responsible seat is admitted to the table');
-  assert.equal(got.state.holder.wave, 'W6');
-  const locked = { ...base, table: { ...base.table, forge: { score: 1, failStreak: 3, lastHeldAt: null, lockedUntilMs: 5000 } } };
-  const alt = recoverPulsar(locked, { currentWave: 'W6', prefer: 'forge', now: 1000 });
-  assert.equal(alt.state.holder.seat, 'voice', 'a locked preferred seat falls back to the next eligible seat');
-  const held = recoverPulsar(got.state, { currentWave: 'W7', prefer: 'critic' });
+  assert.equal(got.picked, null);
+  assert.equal(got.state.holder, null, 'no RACI auto-assign (#208)');
+  assert.equal(got.state.race.wave, 'W6');
+  const heldState = { ...base, holder: { seat: 'forge', wave: 'W6', claimedAt: new Date(1000).toISOString(), mark: '\u{1F52B}' } };
+  const held = recoverPulsar(heldState, { currentWave: 'W7', prefer: 'critic' });
   assert.equal(held.changed, false);
   assert.equal(held.state.holder.seat, 'forge');
   // The live shape: confer while the board has no wave leaves holder null with picked null.
   const conf = conferPulsar({ ...base, holder: { seat: 'voice', wave: 'W3' } }, { verdict: 'yes', currentWave: null, now: 1000 });
   assert.equal(conf.state.holder, null);
   assert.equal(conf.state.lastConfer.picked, null);
-  assert.equal(recoverPulsar(conf.state, { currentWave: 'W6', prefer: 'forge', now: 2000 }).state.holder.seat, 'forge');
+  const postConf = recoverPulsar(conf.state, { currentWave: 'W6', prefer: 'forge', now: 2000 });
+  assert.equal(postConf.state.holder, null);
+  assert.equal(postConf.state.race.wave, 'W6');
 });
 
 test('lights-on lets assigned packet R work and missed-assignment lines nudge, keeps unassigned chatter quiet, dark stays dark', () => {
@@ -179,22 +181,17 @@ test('confer while no wave exists, then a new wave appears: the board assigns an
     writeBoard(data, [card(186, { packet: { raci: 'R=forge A=critic', 'next owner': 'forge' } })], ['acme/app#1']);
     srv = start(data, { sink: sink.url });
     await srv.ready;
-    await until(async () => { const v = await pulsar(srv); return v.holder && v.holder.seat; }, 'no holder recovered\n' + srv.logs());
+    await until(async () => { const v = await pulsar(srv); return v.race && v.race.open; }, 'no riddle race opened\n' + srv.logs());
     view = await pulsar(srv);
     assert.equal(view.wave, 'W2', JSON.stringify(view));
-    assert.equal(view.holder.seat, 'forge', 'responsible seat of the wave leads: ' + JSON.stringify(view));
-    assert.equal(view.holder.wave, 'W2');
-    assert.equal(view.active, true);
+    assert.equal(view.holder, null, 'no RACI auto-assign (#208): ' + JSON.stringify(view));
+    assert.equal(view.race.wave, 'W2');
     assert.deepEqual(view.cards, ['acme/app#186']);
-    await until(() => stored(data, 'forge').some(l => l.id === 'pulsar:lead:W2:forge'), 'lead line missing ' + JSON.stringify(stored(data, 'forge')));
-    // The recovered holder is woken on SEAT_WEBHOOKS. A missed-assignment wake to the same seat moments earlier can
-    // put the lead wake inside the existing per-seat cooldown; the lead line is then delivered with that wake.
-    await until(() => sink.got.some(g => g.path === '/forge'), 'holder seat was not woken ' + JSON.stringify(wakeIds(sink.got)));
+    await until(() => stored(data, 'critic').some(l => l.id === 'pulsar:race:W2:critic'), 'race line missing ' + JSON.stringify(stored(data, 'critic')));
+    await until(() => wakeIds(sink.got).includes('critic pulsar:race:W2:critic'), 'race wake missing ' + JSON.stringify(wakeIds(sink.got)));
     await sleep(800);
-    const forgeWakes = sink.got.filter(g => g.path === '/forge').length;
-    assert.ok(forgeWakes >= 1 && forgeWakes <= 3, 'bounded wakes: ' + forgeWakes);
     for (let i = 0; i < 3; i++) { await pulsar(srv); await sleep(200); }
-    assert.equal(stored(data, 'forge').filter(l => l.id === 'pulsar:lead:W2:forge').length, 1, 'one lead line');
+    assert.equal(stored(data, 'critic').filter(l => l.id === 'pulsar:race:W2:critic').length, 1, 'one race line');
   } finally {
     if (srv) await stop(srv.child);
     await sink.close();
@@ -212,11 +209,12 @@ test('restart with an existing wave and no holder recovers the holder; no work s
     writePulsar(data, null, { seat: 'voice', verdict: 'yes', wave: 'W1', at: '2026-12-27T17:31:56.421Z', picked: null });
     srv = start(data, { sink: sink.url });
     await srv.ready;
-    await until(async () => (await pulsar(srv)).holder, 'holder not recovered on restart\n' + srv.logs());
+    await until(async () => { const v = await pulsar(srv); return v.race && v.race.open; }, 'riddle race not opened on restart\n' + srv.logs());
     const view = await pulsar(srv);
     assert.equal(view.wave, 'W2');
-    assert.equal(view.holder.seat, 'voice', 'no responsible seat on the card: next eligible seat on the table');
-    await until(() => wakeIds(sink.got).includes('voice pulsar:lead:W2:voice'), 'lead wake missing ' + JSON.stringify(wakeIds(sink.got)));
+    assert.equal(view.holder, null, 'no auto-assign on restart (#208)');
+    assert.equal(view.race.wave, 'W2');
+    await until(() => wakeIds(sink.got).includes('critic pulsar:race:W2:critic'), 'race wake missing ' + JSON.stringify(wakeIds(sink.got)));
     await stop(srv.child);
 
     // No actionable work: holder null stays null and nothing is woken.

@@ -13,6 +13,7 @@ import {
   hammerPulsar,
   nextMondayNineChicago,
   passPulsar,
+  approvePulsarTransfer,
   pickNext,
   settleLockouts,
   viewPulsar,
@@ -158,7 +159,12 @@ test('hammer without a recorded confer is refused', () => {
 });
 
 test('new back can be handed the pulsar when free, and not while someone holds it', () => {
-  const free = passPulsar(emptyPulsar(), { seat: 'voice', wave: 'W2', now: Date.parse('2026-12-22T16:00:00Z'), by: 'owner' });
+  const proposed = passPulsar(emptyPulsar(), { seat: 'voice', wave: 'W2', now: Date.parse('2026-12-22T16:00:00Z'), by: 'owner' });
+  assert.equal(proposed.ok, true);
+  assert.equal(proposed.state.holder, null, 'pass waits for Dynamo approval');
+  assert.equal(proposed.state.pendingTransfer.to, 'voice');
+  assert.equal(proposed.state.table.voice.score, 1);
+  const free = approvePulsarTransfer(proposed.state, { approve: true, now: Date.parse('2026-12-22T16:00:01Z') });
   assert.equal(free.ok, true);
   assert.equal(free.state.holder.seat, 'voice');
   assert.equal(free.state.holder.wave, 'W2');
@@ -217,10 +223,13 @@ test('HTTP pulsar read is open, mutations require auth, and a free pass round-tr
   const criticKey = 'critic-' + crypto.randomBytes(8).toString('hex');
   const blinkyKey = 'blinky-' + crypto.randomBytes(8).toString('hex');
   const forgeKey = 'forge-' + crypto.randomBytes(8).toString('hex');
+  const dynamoKey = 'dynamo-' + crypto.randomBytes(8).toString('hex');
   const hash = s => crypto.createHash('sha256').update(s).digest('hex');
   const srv = start(data, {
     INGEST_SECRET: ingest,
-    SEAT_KEYS: JSON.stringify({ critic: hash(criticKey), blinky: hash(blinkyKey), forge: hash(forgeKey) }),
+    SEAT_KEYS: JSON.stringify({ critic: hash(criticKey), blinky: hash(blinkyKey), forge: hash(forgeKey), dynamo: hash(dynamoKey) }),
+    // Dynamo votes only with a key and a wake path (Critic Strict FIX review 6530820137 #1).
+    SEAT_WEBHOOKS: JSON.stringify({ dynamo: { url: 'http://127.0.0.1:9/dynamo' } }), WAKE_KEY_DYNAMO: 'kd',
   });
   try {
     await srv.ready;
@@ -239,8 +248,13 @@ test('HTTP pulsar read is open, mutations require auth, and a free pass round-tr
     const passed = await fetch(srv.base + '/pulsar/pass', { method: 'POST', headers: { 'x-live-ingest': ingest, 'content-type': 'application/json' }, body: JSON.stringify({ seat: 'forge' }) });
     const passedBody = await passed.json();
     assert.equal(passed.status, 200, JSON.stringify(passedBody) + '\n' + srv.logs());
-    assert.equal(passedBody.holder.seat, 'forge');
-    assert.ok(passedBody.holder.wave);
+    assert.equal(passedBody.holder, null, 'pass waits for Dynamo approval');
+    assert.equal(passedBody.pendingTransfer.to, 'forge');
+    const approved = await fetch(srv.base + '/pulsar/approve', { method: 'POST', headers: { authorization: 'Bearer ' + dynamoKey, 'content-type': 'application/json' }, body: JSON.stringify({ approve: true }) });
+    const approvedBody = await approved.json();
+    assert.equal(approved.status, 200, JSON.stringify(approvedBody) + '\n' + srv.logs());
+    assert.equal(approvedBody.holder.seat, 'forge');
+    assert.ok(approvedBody.holder.wave);
     assert.equal(passedBody.table.forge.score, 1);
 
     const heldAgain = await fetch(srv.base + '/pulsar/confer', { method: 'POST', headers: { authorization: 'Bearer ' + blinkyKey, 'content-type': 'application/json' }, body: JSON.stringify({ verdict: 'yes' }) });
@@ -391,8 +405,8 @@ test('HTTP held wave whose closed card left the board awaits confer and confer r
     assert.equal(confer.status, 200, JSON.stringify(confer.body));
     assert.equal(confer.body.lastConfer.verdict, 'yes');
     assert.equal(confer.body.lastConfer.wave, 'W2');
-    assert.ok(confer.body.holder, 'confer picks the next holder');
-    assert.equal(confer.body.holder.wave, 'W3');
+    assert.equal(confer.body.holder, null, 'confer opens a riddle race instead of auto-picking (#208)');
+    assert.ok(confer.body.race && confer.body.race.open === true && confer.body.race.wave === 'W3');
     assert.equal(confer.body.table.voice.score, 2);
   });
 });

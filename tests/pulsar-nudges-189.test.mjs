@@ -49,36 +49,25 @@ test('onboard adds forge and critic, keeps existing rows, scores, and lockouts, 
   assert.equal(onboardPulsarSeats(on.state).changed, false, 'idempotent');
   const reloaded = normalizePulsar(JSON.parse(JSON.stringify(on.state)));
   assert.equal(reloaded.table.forge.seeded, true, 'onboarded mark persists');
-  // Recovery with no responsible seat still falls back to the seat already on the table, not a never-held onboarded seat.
+  // #208: Recovery opens a riddle race instead of auto-assigning by RACI R or fallback.
   const rec = recoverPulsar(reloaded, { currentWave: 'W6', prefer: '', now: Date.now() });
-  assert.equal(rec.picked, 'voice');
-  // Recovery with a responsible seat onboards and assigns it.
+  assert.equal(rec.picked, null);
+  assert.equal(rec.state.holder, null);
+  assert.equal(rec.state.race.wave, 'W6');
   const pref = recoverPulsar(normalizePulsar({ ...emptyPulsar(), table: { voice: { ...voiceRow } } }), { currentWave: 'W6', prefer: 'forge' });
-  assert.equal(pref.picked, 'forge');
+  assert.equal(pref.picked, null);
+  assert.equal(pref.state.holder, null);
+  assert.equal(pref.state.race.wave, 'W6');
 });
 
-test('a fallback holder moves to the wave responsible seat; a passed or preferred hold stays', () => {
+test('routeFallbackHold is a no-op: holds are never silently rerouted by RACI (#208)', () => {
   const base = { ...emptyPulsar(), table: { voice: { ...voiceRow } } };
   const on = onboardPulsarSeats(base).state;
-  const fallback = recoverPulsar(on, { currentWave: 'W6', prefer: '', now: 1000 }).state;
-  assert.equal(fallback.holder.seat, 'voice');
-  const routed = routeFallbackHold(fallback, { currentWave: 'W6', prefer: 'forge', now: 2000 });
-  assert.equal(routed.changed, true);
-  assert.equal(routed.state.holder.seat, 'forge');
-  assert.equal(routed.state.holder.wave, 'W6');
+  const held = { ...on, holder: { seat: 'voice', wave: 'W6', claimedAt: 'x', mark: '' }, history: [{ kind: 'recover', seat: 'voice', wave: 'W6', preferred: false }] };
+  const routed = routeFallbackHold(held, { currentWave: 'W6', prefer: 'forge', now: 2000 });
+  assert.equal(routed.changed, false);
+  assert.equal(routed.state.holder.seat, 'voice');
   assert.equal(routed.state.table.voice.score, 3, 'scores untouched');
-  const again = routeFallbackHold(routed.state, { currentWave: 'W6', prefer: 'critic', now: 3000 });
-  assert.equal(again.changed, false, 'a routed hold is not moved again');
-  const preferred = recoverPulsar(on, { currentWave: 'W6', prefer: 'critic', now: 1000 }).state;
-  assert.equal(routeFallbackHold(preferred, { currentWave: 'W6', prefer: 'forge' }).changed, false);
-  const passed = { ...on, holder: { seat: 'voice', wave: 'W6', claimedAt: 'x', mark: '' }, history: [{ kind: 'pass', seat: 'voice', wave: 'W6' }] };
-  assert.equal(routeFallbackHold(passed, { currentWave: 'W6', prefer: 'forge' }).changed, false);
-  // The replaced wave: fallback holder of W6, board now on W7 with a responsible seat.
-  const moved = routeFallbackHold(fallback, { currentWave: 'W7', prefer: 'forge', now: 2000 });
-  assert.equal(moved.state.holder.seat, 'forge');
-  assert.equal(moved.state.holder.wave, 'W7');
-  const lockedForge = { ...fallback, table: { ...fallback.table, forge: { score: 1, failStreak: 3, lastHeldAt: null, lockedUntilMs: 9000 } } };
-  assert.equal(routeFallbackHold(lockedForge, { currentWave: 'W6', prefer: 'forge', now: 2000 }).changed, false, 'locked responsible seat');
 });
 
 // ---- pure: deferred backlog waves ----
@@ -257,11 +246,10 @@ test('live W6 shape: forge and critic join the table while held, the deferred-ba
     await until(async () => { const v = await pulsar(srv); return v.wave === 'W6' && !v.cards.includes('acme/app#185'); }, 'deferred backlog card still holds W6\n' + srv.logs());
     view = await pulsar(srv);
     assert.ok(view.cards.includes('acme/app#186'), JSON.stringify(view));
-    await until(async () => { const v = await pulsar(srv); return v.holder && v.holder.seat === 'forge'; }, 'fallback holder not routed to responsible seat\n' + srv.logs() + JSON.stringify(await pulsar(srv)));
     view = await pulsar(srv);
+    assert.equal(view.holder.seat, 'voice', 'existing hold is not silently rerouted by RACI (#208)');
     assert.equal(view.holder.wave, 'W6');
     assert.equal(view.active, true);
-    await until(() => stored(data, 'forge').some(l => l.id === 'pulsar:lead:W6:forge'), 'lead line for forge missing ' + JSON.stringify(stored(data, 'forge')));
     // Hammer can name critic now that critic is on the table (no "seat is not on the table").
     const saved = JSON.parse(fs.readFileSync(path.join(data, 'live', 'pulsar.json'), 'utf8'));
     assert.ok(saved.table.critic && saved.table.forge);
