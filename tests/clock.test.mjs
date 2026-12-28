@@ -1,4 +1,5 @@
-// Earpiece beat clock bus (xray#607 Pass 1): GET/POST /clock, sound-only writes, 4 KiB cap, ring of 32, no wakes or disk.
+// Earpiece beat clock bus (xray#607 Pass 1): GET/POST /clock, sound-only writes, 4 KiB cap, ring of 32, no wakes.
+// #235: beats persist the Earpiece state to live/earpiece-clock.json (never the timed-run live/clock.json).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -258,12 +259,16 @@ test('ring caps at 32, sinceTick filters, and clock ticks write no inbox or wake
     await new Promise(r => setTimeout(r, 500));
     assert.deepEqual(hits, [], 'no webhook wakes from clock ticks');
     // #231: accepted beats append compact earpiece_clock rows to the events archive for Replay.
-    // They still must not write the clock itself, inbox lines, or any other disk state.
+    // They still must not write the timed-run clock, inbox lines, or any other disk state.
+    // #235: the only other write is the persisted Earpiece state, live/earpiece-clock.json.
     const after = snapshot(srv.data);
     for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
       if (before[name] === after[name]) continue;
+      if (name === 'live/earpiece-clock.json') continue;
       assert.match(name, /^archive\/\d{4}-\d{2}-\d{2}\/events\.jsonl$/, 'unexpected disk write: ' + name);
     }
+    assert.ok(fs.existsSync(path.join(srv.data, 'live', 'earpiece-clock.json')), 'earpiece state persisted');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(srv.data, 'live', 'earpiece-clock.json'), 'utf8')).state.tick, 50);
     assert.ok(!fs.existsSync(path.join(srv.data, 'live', 'clock.json')));
   } finally {
     await stop(srv);

@@ -5500,8 +5500,35 @@ const cookie = (val, maxAgeS) => `${COOKIE}=${val}; HttpOnly; Secure; SameSite=S
 
 // ---- routes ----
 // Teleport reuses seatOf, restricted to SEAT_KEYS bearers (including both rotation forms).
-// Earpiece clock state lives in process memory only (latest + last 32 updates).
+// Earpiece clock state (latest + last 32 updates). #235: persisted to live/earpiece-clock.json so a restart or
+// redeploy keeps the current track. live/clock.json is the timed-run clock snapshot and is never touched here.
 const earpieceClock = createEarpieceClock();
+const EARPIECE_STATE_FILE = 'earpiece-clock.json';
+function saveEarpieceClock() {
+  bfWrite(EARPIECE_STATE_FILE, JSON.stringify(earpieceClock.snapshot()));
+}
+// Boot restore: the saved file first; if it is missing or unreadable, the newest earpiece_clock row in the archive.
+function loadEarpieceClock() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(STATE_DIR, EARPIECE_STATE_FILE), 'utf8'));
+    if (earpieceClock.restore(saved)) return 'file';
+  } catch { /* no saved Earpiece state yet */ }
+  try {
+    const days = archiveDays();
+    for (let i = days.length - 1; i >= 0; i--) {
+      const rows = readArchive(days[i], 'events').lines.filter(e => e && e.kind === 'earpiece_clock' && typeof e.playing === 'boolean');
+      if (!rows.length) continue;
+      const strip = r => { const { kind, id, t_ct, from, to, src_file, label, ...x } = r; if (!x.updatedAt && t_ct) x.updatedAt = t_ct; return x; };
+      if (earpieceClock.restore({ state: strip(rows[rows.length - 1]), ring: rows.slice(-32).map(strip) })) return 'archive';
+      return null;
+    }
+  } catch (e) { console.log('earpiece: restore failed ' + ((e && e.code) || 'error')); }
+  return null;
+}
+{
+  const from = loadEarpieceClock();
+  if (from) console.log('earpiece: restored current track from ' + from);
+}
 
 // Replay (#231): compact Earpiece history. Changes to track, section, transport, tempo, or accents land immediately.
 // Steady mid-section beats are written at most once per EARPIECE_HISTORY_GAP_MS so a 120 BPM stream stays small.
@@ -5609,7 +5636,7 @@ async function handle(req, res) {
   }
 
 
-  // Earpiece beat clock (xray#607 Pass 1): in-memory clock. Never enqueues inbox lines or fires wakes.
+  // Earpiece beat clock (xray#607 Pass 1): persisted clock (#235). Never enqueues inbox lines or fires wakes.
   // Replay (#231): an accepted beat also appends a compact earpiece_clock row to the events archive so Replay can play it back.
   // A body that validates as an earpiece beat is recorded and does not start a timed run.
   // An empty body, or a clock seat's non-beat body, stays the legacy timed-run start.
@@ -5679,6 +5706,7 @@ async function handle(req, res) {
       value = v.value;
     }
     const state = earpieceClock.record(value, clockBoardWave());
+    saveEarpieceClock();
     archiveEarpieceBeat(state);
     return json(req, res, 200, { ok: true, state });
   }
