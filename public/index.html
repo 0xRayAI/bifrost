@@ -600,6 +600,18 @@ footer a { color: var(--foot); }
   #log li { grid-template-columns: 18ch 1fr; }
   #log .who { display: none; }
 }
+
+.earpiece { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 0; font-size: 12px; color: var(--text); }
+.earpiece[hidden] { display: none !important; }
+.earpiece-label { font-size: 11px; font-weight: 700; letter-spacing: .08em; padding: 3px 8px; border-radius: 999px;
+  color: var(--on); border: 1px solid var(--spectrum-edge); background: var(--spectrum-bg); }
+.earpiece-meta { color: var(--label-sub, var(--text)); }
+.earpiece-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; }
+.earpiece-bars i { display: block; width: 3px; border-radius: 1px; background: var(--spectrum-edge); min-height: 2px; }
+.earpiece a { color: var(--badge-held-fg); }
+.earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label { animation: earpiece-flash .45s ease-out 1; }
+@keyframes earpiece-flash { from { filter: brightness(1.8); } to { filter: none; } }
+@media (prefers-reduced-motion: reduce) { .earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label { animation: none; } }
 </style>
 </head>
 <body>
@@ -619,6 +631,7 @@ footer a { color: var(--foot); }
     </div>
     <p class="status" id="status">Loading…</p>
     <p class="fresh" id="fresh"><span class="fresh-dot"></span><span id="freshText">Loading…</span></p>
+    <div class="earpiece" id="earpiece" hidden aria-live="off"></div>
     <p id="shellBanner" class="shell-banner" hidden><button type="button" id="shellRefresh">New board version — Refresh</button></p>
   </header>
 
@@ -733,6 +746,74 @@ footer a { color: var(--foot); }
 })();
 </script>
 <script src="live.js"></script>
+<script>
+(function () {
+  'use strict';
+  var L = window.LiveMesh;
+  var box = document.getElementById('earpiece');
+  if (!box || !L || typeof L.earpieceView !== 'function') return;
+  var decay = 0;
+  function hide() {
+    box.hidden = true;
+    box.className = 'earpiece';
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (decay) { clearTimeout(decay); decay = 0; }
+  }
+  function span(cls, text) {
+    var el = document.createElement('span');
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function render(view) {
+    while (box.firstChild) box.removeChild(box.firstChild);
+    box.className = 'earpiece' + (view.kick ? ' kick' : '') + (view.drop ? ' drop' : '');
+    box.appendChild(span('earpiece-label', 'Earpiece'));
+    var bits = [];
+    if (view.wave) bits.push(view.wave);
+    if (view.bpm != null) bits.push(view.bpm + ' bpm');
+    if (view.meter) bits.push(view.meter);
+    if (view.bar != null && view.beat != null) bits.push(view.bar + ':' + view.beat);
+    if (view.section) bits.push(view.section);
+    if (view.kick) bits.push('kick');
+    if (view.drop) bits.push('drop');
+    box.appendChild(span('earpiece-meta', bits.join(' · ')));
+    if (view.accents.length) {
+      var bars = span('earpiece-bars', null);
+      bars.setAttribute('aria-hidden', 'true');
+      for (var i = 0; i < view.accents.length; i++) {
+        var bar = document.createElement('i');
+        bar.style.height = Math.max(2, Math.round(view.accents[i] * 16)) + 'px';
+        bars.appendChild(bar);
+      }
+      box.appendChild(bars);
+    }
+    if (view.href && view.href.indexOf('https://') === 0 && L.earpieceHref(view.href)) {
+      var a = document.createElement('a');
+      a.href = view.href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = view.title || 'Now playing';
+      box.appendChild(a);
+    }
+    box.hidden = false;
+    if (decay) clearTimeout(decay);
+    decay = setTimeout(hide, view.remainMs || 0);
+  }
+  function pollEarpiece() {
+    fetch('/clock', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (d) {
+      var view = d ? L.earpieceView(d, Date.now()) : null;
+      if (!view) hide();
+      else render(view);
+    }).catch(function () { hide(); });
+  }
+  pollEarpiece();
+  setInterval(pollEarpiece, L.EARPIECE_POLL_MS || 15000);
+})();
+</script>
+
 <script src="live-config.js"></script>
 <script src="fleet.js"></script>
 <script src="site-config.js"></script>

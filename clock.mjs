@@ -38,6 +38,45 @@ function checkSyncopation(s) {
   return { ok: true, value: { accents: s.accents.slice(), offbeatRatio: s.offbeatRatio, phase: s.phase } };
 }
 
+
+const YT_ID = /^[A-Za-z0-9_-]{11}$/;
+const YT_HOSTS = new Set(['youtu.be', 'www.youtube.com', 'youtube.com']);
+// Optional track metadata only. Canonical https YouTube watch/short URLs; query t/si may be present and is dropped.
+const YT_RAW = /^https:\/\/(?:youtu\.be\/[A-Za-z0-9_-]{11}(?:\?(?:t=\d{1,6}|si=[A-Za-z0-9_-]{1,64})(?:&(?:t=\d{1,6}|si=[A-Za-z0-9_-]{1,64}))?)?|(?:www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}(?:&(?:t=\d{1,6}|si=[A-Za-z0-9_-]{1,64})){0,2})$/;
+
+export function normalizeYoutubeUrl(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 128) return null;
+  if (!YT_RAW.test(raw)) return null;
+  let u;
+  try { u = new URL(raw); } catch { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || u.hash) return null;
+  if (!YT_HOSTS.has(u.hostname)) return null;
+  let id = null;
+  if (u.hostname === 'youtu.be') {
+    const m = /^\/([A-Za-z0-9_-]{11})$/.exec(u.pathname);
+    if (!m) return null;
+    id = m[1];
+  } else {
+    if (u.pathname !== '/watch') return null;
+    const vs = u.searchParams.getAll('v');
+    if (vs.length !== 1 || !YT_ID.test(vs[0])) return null;
+    id = vs[0];
+    for (const k of u.searchParams.keys()) {
+      if (k !== 'v' && k !== 't' && k !== 'si') return null;
+    }
+  }
+  if (!YT_ID.test(id)) return null;
+  return 'https://youtu.be/' + id;
+}
+
+function checkTitle(raw) {
+  if (typeof raw !== 'string') return null;
+  if (/[\u0000-\u001f\u007f<>]/.test(raw)) return null;
+  const t = raw.trim();
+  if (!t || t.length > 80) return null;
+  return t;
+}
+
 // Validate one POST /clock payload. Returns { ok: true, value } with only the known fields, or { ok: false, error }.
 export function validateClock(d) {
   if (!isObj(d)) return fail('body must be a JSON object');
@@ -76,6 +115,18 @@ export function validateClock(d) {
     const s = checkSyncopation(d.syncopation);
     if (!s.ok) return s;
     out.syncopation = s.value;
+  }
+  if (d.youtubeUrl !== undefined) {
+    const yt = normalizeYoutubeUrl(d.youtubeUrl);
+    if (!yt) return fail('youtubeUrl must be a canonical https YouTube watch or short URL');
+    out.youtubeUrl = yt;
+  }
+  if (d.title !== undefined) {
+    const title = checkTitle(d.title);
+    if (!title) return fail('title must be a plain string of at most 80 chars');
+    out.title = title;
+  } else if (out.youtubeUrl) {
+    out.title = 'Now playing';
   }
   return { ok: true, value: out };
 }

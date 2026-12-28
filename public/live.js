@@ -540,6 +540,50 @@
     return brand.logo || '';
   }
 
+
+  /* Earpiece pulse (xray#607 Pass 2). Pure view of GET /clock. No DOM, no timers. */
+  var EARPIECE_FRESH_MS = 10000;
+  var EARPIECE_POLL_MS = 15000;
+  var EARPIECE_YT = /^https:\/\/youtu\.be\/[A-Za-z0-9_-]{11}$/;
+  function earpieceHref(url) {
+    if (typeof url !== 'string' || url.length > 128) return '';
+    return EARPIECE_YT.test(url) ? url : '';
+  }
+  function earpieceView(payload, nowMs) {
+    var state = payload && payload.state;
+    if (!state || state.playing !== true) return null;
+    var at = Date.parse(state.updatedAt || (payload && payload.updatedAt) || '');
+    if (!isFinite(at)) return null;
+    var age = nowMs - at;
+    if (age > EARPIECE_FRESH_MS || age < -EARPIECE_FRESH_MS) return null;
+    var accents = [];
+    var src = state.syncopation && Array.isArray(state.syncopation.accents) ? state.syncopation.accents : [];
+    for (var i = 0; i < src.length && accents.length < 16; i++) {
+      var n = Number(src[i]);
+      if (!isFinite(n)) n = 0;
+      if (n < 0) n = 0;
+      if (n > 1) n = 1;
+      accents.push(n);
+    }
+    var href = earpieceHref(state.youtubeUrl);
+    var title = typeof state.title === 'string' ? state.title.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 80) : '';
+    if (href && !title) title = 'Now playing';
+    return {
+      wave: state.wave == null ? '' : String(state.wave).slice(0, 32),
+      bpm: state.bpm,
+      meter: state.meter == null ? '' : String(state.meter).slice(0, 8),
+      bar: state.bar,
+      beat: state.beat,
+      section: state.section == null ? '' : String(state.section).slice(0, 16),
+      accents: accents,
+      kick: state.kick === true,
+      drop: state.drop === true,
+      href: href,
+      title: href ? title : '',
+      remainMs: Math.max(0, EARPIECE_FRESH_MS - Math.max(0, age))
+    };
+  }
+
   root.LiveMesh = {
     SOURCES: SOURCES, POLL_MS: POLL_MS, PING_MS: PING_MS, AGENTS: AGENTS, SEAT_NAMES: SEAT_NAMES, COLOR: COLOR,
     LABEL: LABEL, SUB: SUB, SQUARE: SQUARE, HUB: HUB, SATS: SATS, EDGES: EDGES, KIND_WORD: KIND_WORD,
@@ -554,6 +598,7 @@
     spectrumTrail: spectrumTrail, packetCore: packetCore, aspectFit: aspectFit,
     activityDetail: activityDetail,
     GLYPH: GLYPH, MARK_PATH: MARK_PATH, activeSeats: activeSeats, recentItems: recentItems, BOT_IMAGES: BOT_IMAGES, BLACKOUT_UNTIL: BLACKOUT_UNTIL,
-    countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow
+    countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow,
+    earpieceView: earpieceView, earpieceHref: earpieceHref, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
