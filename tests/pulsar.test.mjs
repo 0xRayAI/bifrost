@@ -391,8 +391,8 @@ test('HTTP held wave whose closed card left the board awaits confer and confer r
     assert.equal(confer.status, 200, JSON.stringify(confer.body));
     assert.equal(confer.body.lastConfer.verdict, 'yes');
     assert.equal(confer.body.lastConfer.wave, 'W2');
-    assert.ok(confer.body.holder, 'confer picks the next holder');
-    assert.equal(confer.body.holder.wave, 'W3');
+    assert.equal(confer.body.holder, null, 'confer opens a riddle race instead of auto-picking (#208)');
+    assert.ok(confer.body.race && confer.body.race.open === true && confer.body.race.wave === 'W3');
     assert.equal(confer.body.table.voice.score, 2);
   });
 });

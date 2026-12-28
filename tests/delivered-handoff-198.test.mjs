@@ -179,14 +179,12 @@ test('replenishWaves: W7 with bifrost#196 closed and xray#1556 handed off ends; 
   assert.deepEqual(next.wave.cards, ['acme/app#9']);
 });
 
-test('routeFallbackHold: a confer pick that owns none of the wave cards moves to the responsible seat', () => {
+test('routeFallbackHold: no longer reroutes holds to a RACI R seat (#208)', () => {
   const base = { holder: { seat: 'voice', wave: 'W8', claimedAt: '', mark: '' }, table: { voice: { ...voiceRow }, forge: { ...voiceRow, score: 1 } },
     history: [{ kind: 'confer', verdict: 'yes', seat: 'forge', wave: 'W7', picked: 'voice', at: '' }], lastConfer: null };
   const routed = routeFallbackHold(base, { currentWave: 'W8', prefer: 'forge', owners: ['forge'], now: 1000 });
-  assert.equal(routed.changed, true);
-  assert.equal(routed.state.holder.seat, 'forge');
-  assert.equal(routeFallbackHold(base, { currentWave: 'W8', prefer: 'forge', owners: ['forge', 'voice'] }).changed, false, 'pick owns a card');
-  assert.equal(routeFallbackHold(base, { currentWave: 'W8', prefer: 'forge' }).changed, false, 'no owners: unchanged (old callers)');
+  assert.equal(routed.changed, false);
+  assert.equal(routed.state.holder.seat, 'voice');
 });
 
 test('board: W7 held by voice ends on the delivered handoff and Critic gets one pulsar confer W7 line', async () => {

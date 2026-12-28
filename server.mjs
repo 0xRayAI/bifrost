@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
-import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, passPulsar, recoverPulsar, routeFallbackHold, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { claimPulsar, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -1179,29 +1179,7 @@ function postPulsarLine(seat, id, kind, title, reason) {
   noteWake(seat, line);
   return true;
 }
-// Responsible seat of the current wave: packet RACI R, then packet next owner, of the wave's cards still on the board.
-function waveResponsibleSeat(keys) {
-  for (const key of Array.isArray(keys) ? keys : []) {
-    const want = String(key || '').toLowerCase();
-    const card = bfCards.find(c => c && (String(c.key || '').toLowerCase() === want || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
-    if (!card || card.state === 'closed') continue;
-    const seat = assignedSeatOf(card);
-    if (seat) return seat;
-  }
-  return '';
-}
-// #198: every responsible seat of the wave's open cards (a confer pick owning none of them is routed).
-function waveOwnerSeats(keys) {
-  const out = [];
-  for (const key of Array.isArray(keys) ? keys : []) {
-    const want = String(key || '').toLowerCase();
-    const card = bfCards.find(c => c && (String(c.key || '').toLowerCase() === want || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
-    if (!card || card.state === 'closed') continue;
-    const seat = assignedSeatOf(card);
-    if (seat && !out.includes(seat)) out.push(seat);
-  }
-  return out;
-}
+// #208: Pulsar transfers always go through a riddle race (no RACI R auto-assign or fallback reroute).
 // Packet RACI R, else packet next owner, when it names a fleet seat. The card owner (often arch1) is not an assignment.
 function assignedSeatOf(card) {
   const packet = card && card.packet && typeof card.packet === 'object' ? card.packet : {};
@@ -1228,27 +1206,16 @@ function syncPulsarBridge(now = Date.now()) {
       console.log('pulsar: onboarded ' + on.added.join(','));
     }
   } catch (e) { console.log('pulsar: onboard failed ' + ((e && e.message) || 'error')); }
+  // #208: when a wave is open and nobody holds the pulsar, open a riddle race instead of auto-assigning.
   if (wave && !pulsarState.holder) {
     try {
-      const rec = recoverPulsar(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards) });
-      if (rec.changed) {
-        pulsarState = rec.state;
+      const opened = openRiddleRace(pulsarState, { now, currentWave: wave });
+      if (opened.changed) {
+        pulsarState = opened.state;
         try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
-        console.log('pulsar: recovered empty holder -> ' + rec.picked + ' for ' + wave);
+        console.log('pulsar: opened riddle race ' + opened.race.id + ' for ' + wave);
       }
-    } catch (e) { console.log('pulsar: recover failed ' + ((e && e.message) || 'error')); }
-  }
-  // #189: a fallback holder (recovery picked a seat that owns none of the wave's cards) moves to the wave's
-  // responsible seat once the wave has one, e.g. after a deferred-backlog wave takes its actionable cards.
-  if (wave && pulsarState.holder) {
-    try {
-      const routed = routeFallbackHold(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards), owners: waveOwnerSeats(detail.cards) });
-      if (routed.changed) {
-        pulsarState = routed.state;
-        try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
-        console.log('pulsar: fallback holder -> ' + routed.picked + ' for ' + wave);
-      }
-    } catch (e) { console.log('pulsar: route failed ' + ((e && e.message) || 'error')); }
+    } catch (e) { console.log('pulsar: race open failed ' + ((e && e.message) || 'error')); }
   }
   // Missed-assignment recovery rides the same bridge tick (GET /pulsar, reconciliation, evalNudges).
   try { recoverMissedAssignments(now); } catch (e) { console.log('nudge: missed assignment failed ' + ((e && e.message) || 'error')); }
@@ -1283,6 +1250,14 @@ function syncPulsarBridge(now = Date.now()) {
   if (leadId && SEAT_IDS.includes(holder.seat)) {
     postPulsarLine(holder.seat, leadId, 'lead', 'pulsar lead ' + holder.wave,
       'you hold the pulsar for wave ' + holder.wave + ': lead the wave and post progress on the board');
+  }
+  // #208: one race announcement per open wave (deduped by pulsar:race:<wave>); acked once won or wave closes.
+  const raceLineId = view.race && view.race.open && wave ? 'pulsar:race:' + view.race.wave : '';
+  for (const seat of SEAT_IDS) ackPulsarLines(seat, 'race', raceLineId);
+  if (raceLineId) {
+    const announceSeat = review || SEAT_IDS.find(s => seatInbox[s]) || '';
+    postPulsarLine(announceSeat, raceLineId, 'race', 'pulsar riddle race ' + view.race.wave,
+      'wave ' + view.race.wave + ' pulsar is open: solve the riddle (' + view.race.prompt + ') and POST /pulsar {"action":"claim","answer":"..."}');
   }
 }
 
@@ -1725,7 +1700,7 @@ function nudgeLines(now) {
     const closedCard = lineCard(l);
     if (closedCard && closedCard.state === 'closed') continue;
     if (lineHandled(seat, l)) continue;
-    if (isPulsarLine(l, 'stall')) continue;   // #200: a stalled wave escalates once
+    if (isPulsarLine(l, 'stall') || isPulsarLine(l, 'race')) continue;   // #200/#208: stall and race announce once
     if (closedCard && closedCard.kind === 'issue') {
       if (staleIssueWake(seat, l)) continue;
       const reply = issueReply(closedCard);
@@ -5505,6 +5480,28 @@ async function handle(req, res) {
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     const detail = currentBoardWaveDetail();
     return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave }), cards: detail.cards });
+  }
+  if ((p === '/pulsar' && m === 'POST') || p === '/pulsar/claim') {
+    if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+    let who = '';
+    try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    let d;
+    try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); }
+    catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
+    if (!d || typeof d !== 'object') return json(req, res, 400, { error: 'invalid json' });
+    if (p === '/pulsar' && String(d.action || '').trim().toLowerCase() !== 'claim') {
+      return json(req, res, 400, { error: 'action must be claim' });
+    }
+    const now = Date.now();
+    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    const wave = currentBoardWave();
+    const result = claimPulsar(pulsarState, { seat: who, answer: d.answer, raceId: d.raceId, now, currentWave: wave });
+    if (!result.ok) return json(req, res, result.status, { error: result.error });
+    pulsarState = result.state;
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
+    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
   }
   if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });

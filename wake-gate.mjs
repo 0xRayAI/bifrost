@@ -303,7 +303,7 @@ export function isHotfix(line) {
 export function isLadder(line) {
   if (!line) return false;
   // A pulsar confer/lead line is an act-now wave edge: it is not held by the per-kind cooldown of an earlier pulsar wake to the same seat.
-  if (/^pulsar:(confer|lead|stall):/.test(String(line.id || ''))) return true;
+  if (/^pulsar:(confer|lead|stall|race):/.test(String(line.id || ''))) return true;
   if (line.clock === true) return true;
   if (typeOf(line) === 'timed_run') return true;
   if (String(line.id || '').startsWith('clock:')) return true;

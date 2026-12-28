@@ -186,26 +186,25 @@ test('an active hold (awaitingConfer false) writes no confer line', async () => 
 });
 
 for (const verdict of ['yes', 'no']) {
-  test('POST /pulsar/confer ' + verdict + ' acks the confer line and gives the rotated holder one pulsar:lead line + wake', async () => {
+  test('POST /pulsar/confer ' + verdict + ' acks the confer line and opens one pulsar:race line + wake (#208)', async () => {
     await scenario({ closed: true }, async ({ srv, data, sink, keys }) => {
       await pulsar(srv);
       await sleep(300);
       assert.equal(pulsarRows(stored(data, 'critic'), 'pulsar:confer:').length, 1);
       const out = await confer(srv, keys.critic, verdict);
       assert.equal(out.status, 200, JSON.stringify(out.body) + srv.logs());
-      const next = out.body.holder;
-      assert.ok(next, 'confer picks a holder');
-      assert.equal(next.wave, 'W3');
+      assert.equal(out.body.holder, null, 'confer opens a riddle race instead of auto-picking');
+      assert.ok(out.body.race && out.body.race.open === true && out.body.race.wave === 'W3');
       await pulsar(srv);
       await sleep(400);
       assert.equal(acked(data, 'critic').has('pulsar:confer:W2:voice'), true, 'stale confer line acked');
       const openCritic = await openInbox(srv, 'critic', keys.critic);
       assert.equal(openCritic.some(l => l.id === 'pulsar:confer:W2:voice'), false);
-      const leadId = 'pulsar:lead:W3:' + next.seat;
-      const leads = pulsarRows(stored(data, next.seat), 'pulsar:lead:');
-      assert.equal(leads.length, 1, JSON.stringify(stored(data, next.seat)));
-      assert.equal(leads[0].id, leadId);
-      assert.equal(wakeIds(sink.got, next.seat).filter(id => id === leadId).length, 1, JSON.stringify(sink.got));
+      const raceId = 'pulsar:race:W3';
+      const races = pulsarRows(stored(data, 'critic'), 'pulsar:race:');
+      assert.equal(races.length, 1, JSON.stringify(stored(data, 'critic')));
+      assert.equal(races[0].id, raceId);
+      assert.equal(wakeIds(sink.got, 'critic').filter(id => id === raceId).length, 1, JSON.stringify(sink.got));
       // critic re-claiming later is refused by the pulsar itself; nothing new is written
       assert.equal(pulsarRows(stored(data, 'critic'), 'pulsar:confer:').length, 1);
     });
@@ -240,7 +239,8 @@ test('no SEAT_WEBHOOKS entry for critic or the holder: lines are still written a
     assert.equal(out.status, 200, JSON.stringify(out.body));
     await sleep(200);
     assert.equal(acked(data, 'critic').has('pulsar:confer:W2:voice'), true);
-    assert.equal(pulsarRows(stored(data, out.body.holder.seat), 'pulsar:lead:').length, 1);
+    assert.equal(out.body.holder, null);
+    assert.equal(pulsarRows(stored(data, 'critic'), 'pulsar:race:').length, 1);
     assert.equal((await fetch(srv.base + '/healthz')).ok, true);
   });
 });

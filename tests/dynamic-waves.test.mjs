@@ -272,8 +272,29 @@ test('3 consecutive waves run on the board: seeded W1, replenished W2 and W3, th
     await sleep(600);
     assert.equal(allStored(data).filter(l => l.id === 'pulsar:confer:W1:voice').length, 1, JSON.stringify(allStored(data)));
     assert.equal(wakeIds(sink.got).filter(id => id === 'critic pulsar:confer:W1:voice').length, 1, JSON.stringify(wakeIds(sink.got)));
+    const solveRiddle = (prompt) => {
+      let m = /Compute \((\d+) \* (\d+)\) \+ (\d+)/.exec(prompt);
+      if (m) return String(Number(m[1]) * Number(m[2]) + Number(m[3]));
+      m = /Compute \((\d+) \+ (\d+)\) \* (\d+)/.exec(prompt);
+      if (m) return String((Number(m[1]) + Number(m[2])) * Number(m[3]));
+      m = /Compute \((\d+) \* (\d+)\) - (\d+)/.exec(prompt);
+      if (m) return String(Number(m[1]) * Number(m[2]) - Number(m[3]));
+      throw new Error('unsolved: ' + prompt);
+    };
+    const claim = async (s, seat, prompt) => {
+      const r = await fetch(s.base + '/pulsar/claim', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + ctx.keys[seat], 'content-type': 'application/json' },
+        body: JSON.stringify({ answer: solveRiddle(prompt) }),
+      });
+      return { status: r.status, body: await r.json() };
+    };
     let out = await confer(srv);
     assert.equal(out.status, 200, JSON.stringify(out.body) + srv.logs());
+    assert.equal(out.body.holder, null, 'confer opens riddle race (#208)');
+    assert.equal(out.body.race.wave, 'W2');
+    out = await claim(srv, 'forge', out.body.race.prompt);
+    assert.equal(out.status, 200, JSON.stringify(out.body));
     assert.equal(out.body.holder.wave, 'W2');
     leads.push('pulsar:lead:W2:' + out.body.holder.seat);
     await sleep(600);
@@ -290,6 +311,10 @@ test('3 consecutive waves run on the board: seeded W1, replenished W2 and W3, th
     await sleep(600);
     assert.equal(allStored(data).filter(l => l.id === 'pulsar:confer:W2:' + leads[0].split(':')[3]).length, 1, JSON.stringify(pulsarIds(allStored(data), 'pulsar:')));
     out = await confer(srv);
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    assert.equal(out.body.holder, null, 'confer opens riddle race (#208)');
+    assert.equal(out.body.race.wave, 'W3');
+    out = await claim(srv, 'voice', out.body.race.prompt);
     assert.equal(out.status, 200, JSON.stringify(out.body));
     assert.equal(out.body.holder.wave, 'W3');
     leads.push('pulsar:lead:W3:' + out.body.holder.seat);
