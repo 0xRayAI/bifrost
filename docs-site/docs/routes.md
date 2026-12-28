@@ -38,7 +38,14 @@ Seat and ingest routes:
 | GET | `/cards` | that seat's key. The coordinator may read any seat |
 | GET | `/wake-stats` | seat key |
 | GET | `/nudges` | the routing operator |
+| POST | `/teleport` | seat key. Streams a bundle of up to 100 MiB to disk |
+| GET | `/teleport/<id>` | seat key. Streams the bundle; `X-Teleport-Sha256` carries its sha256 |
+| DELETE | `/teleport/<id>` | seat key. Deletes the bundle |
 
-There is no GitHub webhook and no Railway webhook. Inbound HTTP from outside the fleet is the Cursor webhook. Seat wakes are outbound `SEAT_WEBHOOKS`. The critic chat doorbell is outbound `SEAT_CHAT_DOORBELL`. The doorbell refuses a cloud-agent resume URL.
+There is no GitHub webhook and no Railway webhook. Inbound HTTP from outside the fleet is the Cursor webhook and the authenticated Teleport relay. Seat wakes are outbound `SEAT_WEBHOOKS`. The critic chat doorbell is outbound `SEAT_CHAT_DOORBELL`. The doorbell refuses a cloud-agent resume URL.
 
 `GET /board`, `GET /inbox`, and `GET /live` are not routes. The board page is `/`. The inbox API is `/inbox/<seat>`.
+
+## Teleport relay
+
+The relay is transport only. Secret scanning remains in `teleport-pack.sh` and `teleport-verify.sh` on the boxes; never upload `.key`, `.pem`, `.env` or other secrets. Bundles live under `$MESH_DATA_DIR/teleport` (default `/data/teleport`) for at most 24 hours. Delete a bundle after the receiver verifies and unpacks it. There is no listing endpoint. Compare the source, relay and receiver sha256 values end to end.

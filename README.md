@@ -24,6 +24,20 @@ docker build -t bifrost .
 
 The process listens on `PORT` (the image sets 8080). `GET /healthz` is the health check.
 
+## Teleport relay
+
+The Teleport relay is transport only. Run `teleport-pack.sh` before upload and `teleport-verify.sh` on the receiving box to scan bundles for secrets. The relay does not scan bundle contents. Never send `.key`, `.pem`, `.env` or other secrets through it.
+
+All Teleport routes require `Authorization: Bearer <seat key>` matching `SEAT_KEYS`, including both key forms used during rotation. There is no listing endpoint. Any authenticated fleet seat can upload, download or delete a bundle by its id.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/teleport` | Streams the raw request body to disk and returns `201 { id, sha256, bytes, expiresAt }`. Optional `X-Teleport-Sha256` must match the uploaded bytes, otherwise `422` and the upload is deleted. |
+| GET | `/teleport/:id` | Streams the bundle with its sha256 in `X-Teleport-Sha256`. |
+| DELETE | `/teleport/:id` | Deletes the bundle. Delete it immediately after the receiver verifies and unpacks it. |
+
+Bundles are stored in `$MESH_DATA_DIR/teleport` (default `/data/teleport`). The maximum size is 100 MiB; larger uploads get `413`. Bundles expire after 24 hours and are removed by a timer and on access. `TELEPORT_MAX_BYTES` and `TELEPORT_TTL_MS` can lower these limits but cannot raise them. The relay shares the board volume, so it also caps the total it holds, stored bundles plus in-flight uploads, at `TELEPORT_MAX_TOTAL_BYTES` (default 1 GiB, hard ceiling 4 GiB); an upload that would cross it gets `507`, checked on `Content-Length` before any write and again as a chunked upload streams. At most `TELEPORT_MAX_UPLOADS` uploads run at once (default 3, hard ceiling 8); more get `429`. Authenticated uploads may take up to five minutes; other routes keep the server's 30-second request timeout. Logs contain transfer metadata only.
+
 ## Tests
 
 Node 24.22.1:

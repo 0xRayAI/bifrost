@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added the authenticated Teleport relay: POST /teleport, GET /teleport/:id and DELETE /teleport/:id stream bundles through MESH_DATA_DIR/teleport, with sha256 checks, a 100 MiB cap and deletion after at most 24 hours. 0xRayAI/xray#1559
+
 - An open issue whose latest trusted engineering receipts PASS and say Dist HOLD no longer keeps a wave active or gets picked as wave work. The wave ends, Critic gets the normal confer line, and the next wave takes actionable backlog. The GitHub issue stays open and nothing is published. #202
 - Delivered non-code requests leave their wave without a formatted ## Packet handoff, while the GitHub issue stays open. A held wave with no card progress for the tripwire window escalates once to Critic. A receipt that reports a hold no longer resolves a card because it mentions an earlier fix. #200
 

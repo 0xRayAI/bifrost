@@ -37,6 +37,7 @@ import { pinnedOrigin } from './origin.mjs';
 import { missingHandoffs, hotfixMergeLine, isHotfixTitle, isMergeHandoff, ackMergeRecord, handoffKind, routeHandoff, commitInboxMove } from './handoff.mjs';
 import { clockStamp, writeStartAfter } from './chicago-stamp.mjs';
 import { shellVersion, SHELL_HEADER } from './shell-version.mjs';
+import { createTeleportRelay, isTeleportPath } from './teleport-relay.mjs';
 import { applySchedule, normalizeFleetMode, normalizeFleetRoute, scheduleBoundary, wakeAllowed } from './fleet-mode.mjs';
 import { createBatch } from './pr-batch.mjs';
 import { idsToAck, idsToAckOnClose } from './ci-clear.mjs';
@@ -5381,10 +5382,22 @@ function readBody(req, limit) {
 const cookie = (val, maxAgeS) => `${COOKIE}=${val}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeS}`;
 
 // ---- routes ----
+// Teleport reuses seatOf, restricted to SEAT_KEYS bearers (including both rotation forms).
+const teleportRelay = createTeleportRelay({
+  authenticate: req => {
+    const tok = bearerOf(req);
+    if (!tok || tok.startsWith('ghs_')) return null;
+    return seatOf(req);
+  },
+  json, headers: BASE_HEADERS,
+});
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   const m = req.method;
+
+  if (isTeleportPath(req, p)) return teleportRelay.handle(req, res);
 
   if (p === '/cursor/webhook' && m === 'POST') {
     let raw;
@@ -6080,6 +6093,7 @@ async function openMesh() {
   if (process.env.COLLECTOR !== 'off') await readCollectorFeed();
   try { if (sweepShed()) { seq++; fullDirty = true; } } catch { /* the next governor tick retries */ }
   server.listen(PORT, '0.0.0.0', () => {
+    teleportRelay.start();
   const bound = server.address().port;
   const webhookBase = String(process.env.CURSOR_WEBHOOK_BASE || '');
   if (webhookBase.endsWith(':0')) process.env.CURSOR_WEBHOOK_BASE = 'http://127.0.0.1:' + bound;
