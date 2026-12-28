@@ -5399,6 +5399,55 @@ const cookie = (val, maxAgeS) => `${COOKIE}=${val}; HttpOnly; Secure; SameSite=S
 // Teleport reuses seatOf, restricted to SEAT_KEYS bearers (including both rotation forms).
 // Earpiece clock state lives in process memory only (latest + last 32 updates).
 const earpieceClock = createEarpieceClock();
+
+// Replay (#231): compact Earpiece history. Changes to track, section, transport, tempo, or accents land immediately.
+// Steady mid-section beats are written at most once per EARPIECE_HISTORY_GAP_MS so a 120 BPM stream stays small.
+// Archive only: no inbox line, no wake, and the live feed is not touched.
+const EARPIECE_HISTORY_GAP_MS = 3000;
+let earpieceHistoryLast = null;
+function earpieceHistorySig(state) {
+  const accents = state.syncopation && Array.isArray(state.syncopation.accents) ? state.syncopation.accents : null;
+  return JSON.stringify([
+    state.youtubeUrl || '', state.title || '', state.section || '', state.playing === true,
+    state.drop === true, state.kick === true, state.bpm, state.meter || '', state.wave || '', accents,
+  ]);
+}
+function archiveEarpieceBeat(state) {
+  if (!state || typeof state !== 'object') return false;
+  const at = Date.parse(state.updatedAt || '') || Date.now();
+  const sig = earpieceHistorySig(state);
+  const changed = !earpieceHistoryLast || earpieceHistoryLast.sig !== sig;
+  const due = !earpieceHistoryLast || at - earpieceHistoryLast.at >= EARPIECE_HISTORY_GAP_MS;
+  if (!changed && !due) return false;
+  const ev = {
+    id: 'earpiece:' + state.tick + ':' + state.updatedAt,
+    t_ct: ctOffset(state.updatedAt || at),
+    kind: 'earpiece_clock',
+    from: 'sound',
+    to: 'Bifrost',
+    src_file: 'clock',
+    label: 'earpiece',
+    bpm: state.bpm,
+    meter: state.meter,
+    bar: state.bar,
+    beat: state.beat,
+    section: state.section,
+    playing: state.playing === true,
+    kick: state.kick === true,
+    drop: state.drop === true,
+    updatedAt: state.updatedAt,
+    tick: state.tick,
+  };
+  if (state.positionMs !== undefined) ev.positionMs = state.positionMs;
+  if (state.syncopation) ev.syncopation = state.syncopation;
+  if (state.youtubeUrl) ev.youtubeUrl = state.youtubeUrl;
+  if (state.title) ev.title = state.title;
+  if (state.wave != null) ev.wave = state.wave;
+  const ok = appendArchive('events', ev);
+  if (ok) earpieceHistoryLast = { at, sig };
+  return ok;
+}
+
 // Last board wave seen by syncPulsarBridge. The clock reads this cache (or the pulsar holder's wave) and never
 // runs nextWave/replenishWaves itself, so a beat POST or clock GET does no wave bookkeeping.
 function clockBoardWave() {
@@ -5456,7 +5505,9 @@ async function handle(req, res) {
     return json(req, res, 200, fleetMode);
   }
 
-  // Earpiece beat clock (xray#607 Pass 1): in-memory only. Never enqueues inbox lines, fires wakes, or writes disk/history.
+
+  // Earpiece beat clock (xray#607 Pass 1): in-memory clock. Never enqueues inbox lines or fires wakes.
+  // Replay (#231): an accepted beat also appends a compact earpiece_clock row to the events archive so Replay can play it back.
   // A body that validates as an earpiece beat is recorded and does not start a timed run.
   // An empty body, or a clock seat's non-beat body, stays the legacy timed-run start.
   if (p === '/clock') {
@@ -5525,6 +5576,7 @@ async function handle(req, res) {
       value = v.value;
     }
     const state = earpieceClock.record(value, clockBoardWave());
+    archiveEarpieceBeat(state);
     return json(req, res, 200, { ok: true, state });
   }
 
