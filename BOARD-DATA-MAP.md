@@ -113,3 +113,7 @@ Until a seat posts `--note`, the board can show `Blaze → forge` and cannot sho
 `tests/board-face.test.mjs` loads a fixture and checks: merged tile matches its id list and filters the board, a finished-and-merged card is under done, a stale cloud row is not in the open cloud group, an acked lane has no header, the queue drops nudges, the log has no duplicate rows, the slider is inside the mesh panel, activity starts open, and both themes clear 4.5:1 on body text and card titles.
 
 `tests/test_board.py` `test_pr_close_with_merged_at_counts_as_merged` checks the merged-versus-unmerged split. `tests/test_activity_281.py` `test_launcher_idle_after_six_hours` checks the stale cloud window.
+
+## Teleport relay
+
+`POST /teleport`, `GET /teleport/:id` and `DELETE /teleport/:id` require a `SEAT_KEYS` bearer. The raw bundle and its metadata are stored only in `$MESH_DATA_DIR/teleport` (default `/data/teleport`), up to 100 MiB per bundle, and are deleted by `DELETE` or within 24 hours. They are not added to the board feed or archive. The relay is transport only: `teleport-pack.sh` and `teleport-verify.sh` scan for secrets on the boxes.
