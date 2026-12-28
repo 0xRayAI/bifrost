@@ -283,3 +283,219 @@ test('replay page renders the earpiece strip from history at the playhead and re
   await flush();
   assert.equal(box.hidden, true, 'leaving replay restores live clock, which is stale here');
 });
+
+function replayHarness(initial, initialPlayhead, initialFailure = null) {
+  const L = loadLive();
+  const t0 = Date.parse('2026-12-28T15:37:12.000Z');
+  const h = {
+    t0, now: t0 + 3600e3, playhead: initialPlayhead ?? t0 + 1000,
+    history: initial, failure: initialFailure, requests: [], pending: null,
+    box: new Element('div'),
+  };
+  let nextTimer = 1;
+  const timers = new Map();
+  const document = {
+    hidden: false,
+    getElementById: id => id === 'earpiece' ? h.box : null,
+    createElement: tag => new Element(tag),
+    addEventListener() {},
+  };
+  const window = {
+    LiveMesh: L,
+    matchMedia: () => ({ matches: false }),
+    bifrostReplayPlayhead: () => h.playhead,
+  };
+  const fetchFn = async (url) => {
+    const u = String(url);
+    if (u.startsWith('/history')) {
+      h.requests.push(u);
+      if (h.pending) await h.pending;
+      const day = decodeURIComponent(u.split('date=')[1] || '');
+      if (h.failure && (!h.failureDay || h.failureDay === day)) {
+        if (h.failure === 'network') throw new Error('network down');
+        if (h.failure === 'http') return { ok: false, status: 503, json: async () => ({ error: 'unavailable' }) };
+        if (h.failure === 'json') return { ok: true, json: async () => { throw new Error('bad json'); } };
+        if (h.failure === 'shape') return { ok: true, json: async () => ({}) };
+      }
+      const events = h.history.slice();
+      return { ok: true, json: async () => ({ events }) };
+    }
+    return {
+      ok: true,
+      headers: { get: () => new Date(h.now).toUTCString() },
+      json: async () => ({ state: null }),
+    };
+  };
+  const setTimer = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+  class FakeDate extends Date { static now() { return h.now; } }
+  new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'Date', pageScript())(
+    window, document, fetchFn, setTimer, id => timers.delete(id), FakeDate,
+  );
+  h.flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r)); };
+  h.tick = async (advance = 0) => {
+    h.now += advance;
+    const entry = [...timers].find(([, timer]) => timer.fn.name === 'watchReplay');
+    assert.ok(entry, 'watchReplay is scheduled');
+    timers.delete(entry[0]);
+    entry[1].fn();
+    await h.flush();
+    // Paint again after the asynchronous history request settles.
+    const next = [...timers].find(([, timer]) => timer.fn.name === 'watchReplay');
+    assert.ok(next, 'watchReplay is rescheduled');
+    timers.delete(next[0]);
+    next[1].fn();
+    await h.flush();
+  };
+  h.section = () => {
+    const meta = h.box.children.find(el => el.className === 'earpiece-meta');
+    return h.box.hidden || !meta ? '' : meta.textContent;
+  };
+  return h;
+}
+
+function replayBeat(at, extra = {}) {
+  return {
+    id: 'earpiece:' + at, kind: 'earpiece_clock',
+    t_ct: new Date(at).toISOString(), updatedAt: new Date(at).toISOString(),
+    ...beat(), ...extra,
+  };
+}
+
+test('replay refetches history when the playhead passes the newest loaded beat', async () => {
+  const t0 = Date.parse('2026-12-28T15:37:12.000Z');
+  const h = replayHarness([replayBeat(t0)]);
+  await h.flush();
+  await h.tick();
+  assert.match(h.section(), /verse/);
+  const first = h.requests.length;
+  assert.ok(first > 0);
+
+  h.history.push(replayBeat(t0 + 600000, { section: 'chorus', youtubeUrl: YT, title: 'Temperature City' }));
+  h.playhead = t0 + 601000;
+  await h.tick(1000);
+  assert.equal(h.requests.length, first, 'watcher ticks do not immediately refetch');
+  await h.tick(4000);
+  assert.ok(h.requests.length > first, 'passing the newest loaded beat refetches history');
+  assert.match(h.section(), /chorus/);
+  assert.equal(h.box.children.find(el => el.tag === 'a')?.href, YT);
+});
+
+test('replay refreshes today after a short TTL, including an initially empty history', async () => {
+  const t0 = Date.parse('2026-12-28T15:37:12.000Z');
+  const h = replayHarness([]);
+  await h.flush();
+  await h.tick();
+  assert.equal(h.box.hidden, true);
+  h.history.push(replayBeat(t0), replayBeat(t0 + 60000, { playing: false }));
+  await h.tick(15000);
+  assert.match(h.section(), /verse/, 'empty initial history is refreshed');
+
+  // The playhead is still before the newest loaded beat, so only the TTL can trigger this refresh.
+  h.history.push(replayBeat(t0 + 500, { section: 'bridge' }));
+  const before = h.requests.length;
+  await h.tick(1000);
+  assert.equal(h.requests.length, before, 'cached history is reused before the TTL');
+
+  let release;
+  h.pending = new Promise(r => { release = r; });
+  await h.tick(14000);
+  const during = h.requests.length;
+  assert.ok(during > before, 'today is refetched when the TTL expires');
+  await h.tick(80);
+  await h.tick(80);
+  assert.equal(h.requests.length, during, 'no overlapping history requests');
+  release();
+  h.pending = null;
+  await h.flush();
+  await h.tick();
+  assert.match(h.section(), /bridge/);
+});
+
+for (const failure of ['http', 'network', 'json', 'shape']) {
+  test('replay retries history after a failed ' + failure + ' fetch', async () => {
+    const t0 = Date.parse('2026-12-28T15:37:12.000Z');
+    const h = replayHarness([replayBeat(t0)], t0 + 1000, failure);
+    await h.flush();
+    await h.tick();
+    assert.equal(h.box.hidden, true);
+    const first = h.requests.length;
+    assert.ok(first > 0);
+    await h.tick(80);
+    assert.equal(h.requests.length, first, 'failed fetches are not retried on every watcher tick');
+
+    h.failure = null;
+    await h.tick(3000);
+    assert.ok(h.requests.length > first, 'history is retried after failure');
+    assert.match(h.section(), /verse/, 'replay renders after the retry succeeds');
+
+    // A failed refresh keeps the previously loaded beats and retries sooner than the normal TTL.
+    h.failure = failure;
+    h.failureDay = chicagoDay(h.now);
+    await h.tick(15000);
+    assert.match(h.section(), /verse/, 'failed refresh keeps previously loaded beats');
+    h.failure = null;
+    h.history.push(replayBeat(t0 + 500, { section: 'outro' }));
+    const failedCount = h.requests.length;
+    await h.tick(3000);
+    assert.ok(h.requests.length > failedCount, 'failed refresh is retried');
+    assert.match(h.section(), /outro/);
+  });
+}
+
+test('history day log omits earpiece_clock beats and keeps other activity', async () => {
+  const html = fs.readFileSync(path.join(APP, 'public', 'index.html'), 'utf8');
+  const start = html.indexOf("var historySel = $('historyDay');");
+  assert.ok(start >= 0, 'historyDay handler exists');
+  const end = html.indexOf('function foldSaved()', start);
+  assert.ok(end > start, 'historyDay handler end exists');
+
+  const handlers = {};
+  const sel = { value: '', addEventListener: (name, fn) => { handlers[name] = fn; } };
+  const log = {
+    children: [],
+    set textContent(v) { this.children = []; },
+    appendChild(child) { this.children.push(child); return child; },
+  };
+  const label = { textContent: 'Activity' };
+  const elements = { historyDay: sel, log, activityLabel: label };
+  let events = [];
+  const urls = [];
+  const fetchFn = async url => {
+    urls.push(url);
+    return { ok: true, json: async () => ({ events }) };
+  };
+  new Function('$', 'fetch', 'loadHistoryDays', 'appendLogRow', 'wbEl', 'lastLogKey', html.slice(start, end))(
+    id => elements[id] || null,
+    fetchFn,
+    () => {},
+    (ul, e) => ul.appendChild({ id: e.id, kind: e.kind }),
+    (tag, cls, text) => ({ tag, text }),
+    '',
+  );
+  const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r)); };
+  const t0 = Date.parse('2026-12-28T15:37:12.000Z');
+  const at = ms => new Date(t0 + ms).toISOString();
+
+  events = [
+    { id: 'a', kind: 'seat_turn', t_ct: at(0) },
+    ...Array.from({ length: 1200 }, (_, i) => replayBeat(t0 + 1000 + i)),
+    { id: 'b', kind: 'seat_ack', t_ct: at(5000) },
+  ];
+  sel.value = '2026-12-28';
+  handlers.change();
+  await flush();
+  assert.equal(urls[0], '/history?date=2026-12-28');
+  assert.equal(label.textContent, 'History · 2026-12-28');
+  assert.deepEqual(log.children.map(row => row.id), ['b', 'a']);
+  assert.equal(events.length, 1202, 'source history is not mutated');
+
+  events = [replayBeat(t0)];
+  sel.value = '2026-12-27';
+  handlers.change();
+  await flush();
+  assert.deepEqual(log.children, [{ tag: 'li', text: 'No events this day' }]);
+
+  sel.value = '';
+  handlers.change();
+  assert.equal(label.textContent, 'Activity');
+});

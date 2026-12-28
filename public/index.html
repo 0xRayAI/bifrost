@@ -768,6 +768,14 @@ footer a { color: var(--foot); }
   var replayEvents = [];
   var replayLoaded = false;
   var replayLoading = false;
+  var replayFetchedAt = 0;
+  var replayFailed = false;
+  var replayNewest = -Infinity;
+  var replayLoadedDays = {};
+  var replayLoadedToday = '';
+  var REPLAY_HISTORY_TTL_MS = 15000;
+  var REPLAY_HISTORY_AHEAD_MS = 5000;
+  var REPLAY_HISTORY_RETRY_MS = 3000;
   var replayKey = '';
   var inReplay = false;
   function clearTimers() {
@@ -872,26 +880,59 @@ footer a { color: var(--foot); }
     if (replayLoading || typeof fetch !== 'function') return;
     replayLoading = true;
     var days = {};
+    var today = chicagoDay(Date.now());
     days[chicagoDay(t)] = 1;
     days[chicagoDay(t - 36 * 3600 * 1000)] = 1;
-    days[chicagoDay(Date.now())] = 1;
+    days[today] = 1;
     var list = Object.keys(days);
     Promise.all(list.map(function (day) {
       return fetch('/history?date=' + encodeURIComponent(day), { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
-        return r.ok ? r.json() : null;
+        if (!r.ok) throw new Error('history ' + r.status);
+        return r.json();
       }).then(function (b) {
-        return b && Array.isArray(b.events) ? b.events : [];
-      }).catch(function () { return []; });
+        if (!b || !Array.isArray(b.events)) throw new Error('invalid history');
+        return b.events;
+      });
     })).then(function (groups) {
       var out = [];
       groups.forEach(function (g) { out = out.concat(g); });
       replayEvents = out.filter(function (e) { return e && e.kind === 'earpiece_clock'; });
+      replayNewest = -Infinity;
+      replayEvents.forEach(function (e) {
+        var at = Date.parse(e.updatedAt || e.t_ct || '');
+        if (isFinite(at) && at > replayNewest) replayNewest = at;
+      });
+      replayLoadedDays = days;
+      replayLoadedToday = today;
       replayLoaded = true;
+      replayFailed = false;
+      replayFetchedAt = Date.now();
       replayLoading = false;
-    }).catch(function () { replayLoading = false; });
+    }).catch(function () {
+      // Keep the last successful events, but retry on a later watcher tick.
+      replayLoaded = false;
+      replayFailed = true;
+      replayFetchedAt = Date.now();
+      replayLoading = false;
+    });
+  }
+  function refreshReplayHistory(t) {
+    if (replayLoading) return;
+    var now = Date.now();
+    var age = now - replayFetchedAt;
+    if (!replayLoaded) {
+      if (!replayFailed || age >= REPLAY_HISTORY_RETRY_MS || age < 0) loadReplayHistory(t);
+      return;
+    }
+    var today = chicagoDay(now);
+    var day = chicagoDay(t);
+    if (!replayLoadedDays[day] || age < 0) { loadReplayHistory(t); return; }
+    // The replay watcher runs every 80 ms, so throttle refreshes of the full history payloads.
+    if (day !== today && day !== replayLoadedToday) return;
+    if (age >= REPLAY_HISTORY_TTL_MS || (t > replayNewest && age >= REPLAY_HISTORY_AHEAD_MS)) loadReplayHistory(t);
   }
   function paintReplay(t) {
-    if (!replayLoaded) loadReplayHistory(t);
+    refreshReplayHistory(t);
     var picked = L.earpieceReplayState ? L.earpieceReplayState(replayEvents, t) : null;
     if (!picked) {
       if (!box.hidden || latest) hide();
@@ -2550,7 +2591,7 @@ footer a { color: var(--foot); }
         if (lab) lab.textContent = 'History · ' + day;
         var ul = $('log'); if (!ul) return;
         ul.textContent = '';
-        var events = b.events || [];
+        var events = (b.events || []).filter(function (e) { return !e || e.kind !== 'earpiece_clock'; });
         if (!events.length) { ul.appendChild(wbEl('li', '', 'No events this day')); return; }
         events.slice().sort(function (a, b) { return (Date.parse(b.t_ct) || 0) - (Date.parse(a.t_ct) || 0); }).forEach(function (e) {
           appendLogRow(ul, e);
