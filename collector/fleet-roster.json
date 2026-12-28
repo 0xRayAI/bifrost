@@ -42,7 +42,7 @@
     "arch1": "core dev",
     "mill": "implementer",
     "near": "NEAR scout",
-    "nibbler": "feed scout",
+    "nibbler": "internal reporter",
     "herald": "outreach",
     "voice": "voice",
     "lookout": "lookout",

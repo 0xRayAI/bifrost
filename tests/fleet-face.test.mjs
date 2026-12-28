@@ -82,7 +82,8 @@ test('the committed roster is this deploy, and the page sources do not repeat a 
   assert.equal(face.roles.review, 'critic');
   assert.deepEqual(face.station, ['forge', 'critic', 'blinky', 'arch1']);
   assert.equal(face.spec.wordmark, true);
-  assert.deepEqual(face.spec.avatars, ['blinky', 'critic', 'forge', 'near', 'herald', 'arch1']);
+  assert.deepEqual(face.spec.avatars, ['blinky', 'critic', 'forge', 'near', 'nibbler', 'herald', 'arch1', 'voice', 'lookout']);
+  assert.equal(roster.roles.nibbler, 'internal reporter');
   assert.equal(face.spec.glyphs.lookout, '🔭');
   assert.equal(face.spec.glyphs.rivet, '🔩');
   assert.equal(face.spec.layout.sats.lookout[0], 820);
@@ -205,7 +206,16 @@ test('GET /avatars/forge.png is served from config/avatars without LIVE_AVATAR_D
     const body = Buffer.from(await ok.arrayBuffer());
     assert.ok(body.length > 32);
     assert.deepEqual([...body.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
-    const missing = await fetch(srv.base + '/avatars/lookout.png');
+    // bifrost#207: the v6 seat portraits ship beside the first six.
+    for (const seat of ['voice', 'lookout', 'dynamo', 'rivet', 'nibbler']) {
+      const res = await fetch(srv.base + '/avatars/' + seat + '.png');
+      assert.equal(res.status, 200, seat);
+      assert.match(res.headers.get('content-type') || '', /image\/png/);
+      const png = Buffer.from(await res.arrayBuffer());
+      assert.deepEqual([...png.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], seat);
+      assert.ok(png.length < 32 * 1024, seat + ' portrait stays small');
+    }
+    const missing = await fetch(srv.base + '/avatars/mill.png');
     assert.equal(missing.status, 404);
     const spec = await (await fetch(srv.base + '/fleet.js')).text();
     assert.match(spec, /"avatars":\[/);
