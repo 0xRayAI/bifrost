@@ -171,17 +171,20 @@ test('replay playhead selects the earpiece beat at t and hides before it or afte
   assert.equal(mid.state.section, 'drop');
   assert.equal(mid.state.youtubeUrl, YT);
   assert.equal(mid.state.title, 'Temperature City');
-  const view = L.earpieceView(mid, t0 + 1500, L.EARPIECE_REPLAY_GAP_MS);
+  const view = L.earpieceView(mid, t0 + 1500);
   assert.ok(view, 'replay view survives past the live 20s window');
   assert.equal(view.href, YT);
   assert.equal(view.title, 'Temperature City');
-  const step = L.earpieceStep(view, t0 + 1500, L.EARPIECE_REPLAY_GAP_MS);
+  const step = L.earpieceStep(view, t0 + 1500);
   assert.equal(step.active, true);
   assert.ok(step.activeAccent >= 0);
   assert.equal(L.earpieceReplayState(events, t0 + 8000), null, 'playing false hides');
   assert.equal(L.earpieceReplayState(events, t0 + 8000 + 10), null);
   const later = L.earpieceReplayState(events, t0 + L.EARPIECE_REPLAY_GAP_MS + 1);
-  assert.equal(later, null, 'gap after the last playing beat hides');
+  assert.equal(later, null, 'after playing false the strip stays hidden however late');
+  // #235: without the stop event, the playing beat holds 10 minutes later (past the old 180 s gap).
+  const held = L.earpieceReplayState([events[0]], t0 + 10 * 60000);
+  assert.ok(held && held.state.playing === true, 'playing track holds past the old replay gap');
 });
 
 class Element {

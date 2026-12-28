@@ -1,6 +1,6 @@
 // Earpiece beat clock bus (0xRayAI/xray#607, Pass 1).
-// Pure in-memory state: the latest clock snapshot plus a bounded ring of the last RING_MAX updates.
-// No disk, no history, no inbox lines, no wakes. JSON only: raw audio never touches the bus.
+// In-memory state: the latest clock snapshot plus a bounded ring of the last RING_MAX updates.
+// No history, no inbox lines, no wakes. snapshot()/restore() let server.mjs persist it across restarts (#235). JSON only: raw audio never touches the bus.
 
 export const RING_MAX = 32;
 export const CLOCK_MAX_BYTES = 4096;
@@ -166,5 +166,24 @@ export function createClock({ ringMax = RING_MAX, now = () => Date.now() } = {})
     return { ok: true, state: latest ? fill(copy(latest)) : null, ring: entries.map(e => fill(copy(e))), wave: boardWave, updatedAt };
   }
 
-  return { record, view, size: () => ring.length };
+  // Persistence (#235): snapshot for live/earpiece-clock.json, and restore of a saved snapshot on boot.
+  function snapshot() {
+    return { state: copy(latest), ring: copy(ring), tick, updatedAt };
+  }
+
+  // Accepts { state, ring, tick } (a snapshot) or a bare recorded state. Ignores anything without a boolean playing.
+  function restore(saved) {
+    if (!isObj(saved)) return false;
+    const st = isObj(saved.state) ? saved.state : (typeof saved.playing === 'boolean' ? saved : null);
+    if (!st || typeof st.playing !== 'boolean' || !Number.isFinite(Date.parse(st.updatedAt || ''))) return false;
+    const savedRing = Array.isArray(saved.ring) ? saved.ring.filter(e => isObj(e) && typeof e.playing === 'boolean') : [];
+    ring = (savedRing.length ? savedRing : [st]).slice(-ringMax).map(copy);
+    latest = copy(st);
+    updatedAt = st.updatedAt;
+    const ticks = [saved.tick, st.tick, ...ring.map(e => e.tick)].filter(n => Number.isInteger(n) && n >= 0);
+    tick = ticks.length ? Math.max(...ticks) : 0;
+    return true;
+  }
+
+  return { record, view, snapshot, restore, size: () => ring.length };
 }

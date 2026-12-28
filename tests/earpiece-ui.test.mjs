@@ -143,7 +143,7 @@ test('board pulse renderer uses safe DOM links and polls GET /clock', () => {
   assert.ok(start > 0);
 });
 
-test('earpieceView shows a fresh playing beat and hides stale or stopped ones', async () => {
+test('earpieceView shows a playing track however old and hides only stopped ones (#235)', async () => {
   const live = fs.readFileSync(path.join(APP, 'public', 'live.js'), 'utf8');
   const box = {};
   new Function('globalThis', live)(box);
@@ -166,33 +166,36 @@ test('earpieceView shows a fresh playing beat and hides stale or stopped ones', 
   assert.deepEqual(view.accents, [0.2, 1, 0.5]);
   assert.equal(view.kick, true);
   assert.equal(L.earpieceView({ state: { ...fresh.state, playing: false } }, now), null);
-  assert.equal(L.earpieceView({ state: { ...fresh.state, updatedAt: '2026-12-28T11:59:30.000Z' } }, now), null);
+  // #235: 30 s old (past the old 20 s freshness window) still shows; the track holds until replaced or stopped.
+  const old = L.earpieceView({ state: { ...fresh.state, updatedAt: '2026-12-28T11:59:30.000Z' } }, now);
+  assert.ok(old, 'an older playing track stays visible');
+  assert.equal(old.title, 'Temperature City');
   assert.equal(L.earpieceHref('javascript:alert(1)'), '');
   assert.equal(L.earpieceHref('https://evil.example/watch?v=mh4AQkw4Jjc'), '');
   const unsafe = L.earpieceView({ state: { ...fresh.state, youtubeUrl: 'javascript:alert(1)' } }, now);
   assert.equal(unsafe.href, '');
 });
 
-test('a steady beat stream never hides between polls, and age uses the server clock', async () => {
+test('a playing track never hides by age, and beat phase uses the server clock (#235)', async () => {
   const live = fs.readFileSync(path.join(APP, 'public', 'live.js'), 'utf8');
   const box = {};
   new Function('globalThis', live)(box);
   const L = box.LiveMesh;
-  assert.ok(L.EARPIECE_FRESH_MS > L.EARPIECE_POLL_MS, 'freshness window must outlast the poll interval');
-  assert.ok(L.EARPIECE_FRESH_MS >= L.EARPIECE_POLL_MS + 5000, 'freshness window needs >= 5s slack over the poll');
+  assert.equal(L.EARPIECE_FRESH_MS, undefined, 'no live freshness window (#235)');
   const posted = Date.parse('2026-12-28T12:00:00.000Z');
   const state = { playing: true, updatedAt: '2026-12-28T12:00:00.000Z', bpm: 120, meter: '4/4', bar: 1, beat: 1, section: 'verse' };
   // A beat sampled just after a poll is still shown when the next poll lands.
   const view = L.earpieceView({ state }, posted + L.EARPIECE_POLL_MS);
   assert.ok(view, 'beat must still show at the next poll');
-  assert.ok(view.remainMs > 0 && view.remainMs >= L.EARPIECE_FRESH_MS - L.EARPIECE_POLL_MS);
+  assert.ok(L.earpieceView({ state }, posted + 5 * 60000), 'beat still shows 5 minutes later');
   assert.equal(view.beatMs, 500, 'bars pulse at 60/bpm between polls');
   // A viewer whose clock is 60s fast still sees a fresh beat: the page measures against the server Date header.
   const skewedClient = posted + 60000;
   const srvNow = L.earpieceServerNow('Mon, 28 Dec 2026 12:00:02 GMT', skewedClient);
   assert.equal(srvNow, posted + 2000);
   assert.ok(L.earpieceView({ state }, srvNow));
-  assert.equal(L.earpieceView({ state }, skewedClient), null);
+  // Age no longer hides a track; the server Date header still corrects the beat phase via clockSkew.
+  assert.ok(L.earpieceView({ state }, skewedClient));
   assert.equal(L.earpieceServerNow('', 123), 123);
   assert.equal(L.earpieceServerNow('garbage', 123), 123);
 });
@@ -232,9 +235,11 @@ test('earpieceStep advances bar and beat by elapsed time at bpm', async () => {
 
   assert.equal(L.earpieceStep({ ...state, playing: false }, at + 100).active, false);
   assert.equal(L.earpieceStep({ ...state, playing: false }, at + 100).reason, 'stopped');
-  const stale = L.earpieceStep(state, at + L.EARPIECE_FRESH_MS + 1);
-  assert.equal(stale.active, false);
-  assert.equal(stale.reason, 'stale');
+  // #235: no stale cutoff; 5 minutes on, the step is still active and keeps advancing beats.
+  const later = L.earpieceStep(state, at + 5 * 60000);
+  assert.equal(later.active, true);
+  assert.equal(later.bar, 153);
+  assert.equal(later.beat, 2);
 
   const slow = L.earpieceStep({ ...state, bpm: 20 }, at);
   assert.equal(slow.beatMs, 3000);

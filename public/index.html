@@ -760,7 +760,7 @@ footer a { color: var(--foot); }
   var L = window.LiveMesh;
   var box = document.getElementById('earpiece');
   if (!box || !L || typeof L.earpieceView !== 'function' || typeof L.earpieceStep !== 'function') return;
-  var decay = 0, stepTimer = 0, pollTimer = 0, replayTimer = 0;
+  var stepTimer = 0, pollTimer = 0, replayTimer = 0;
   var latest = null;
   var clockSkew = 0;
   var metaEl = null, barsEl = null, labelEl = null;
@@ -779,7 +779,6 @@ footer a { color: var(--foot); }
   var replayKey = '';
   var inReplay = false;
   function clearTimers() {
-    if (decay) { clearTimeout(decay); decay = 0; }
     if (stepTimer) { clearTimeout(stepTimer); stepTimer = 0; }
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
   }
@@ -807,8 +806,7 @@ footer a { color: var(--foot); }
     if (!latest || document.hidden) return;
     var t = inReplay ? playhead() : (Date.now() + clockSkew);
     if (inReplay && t == null) { leaveReplay(); return; }
-    var fresh = inReplay ? (L.EARPIECE_REPLAY_GAP_MS || 180000) : undefined;
-    var step = L.earpieceStep(latest, t, fresh);
+    var step = L.earpieceStep(latest, t);
     if (!step || !step.active) { hide(); if (!inReplay) schedulePoll(false); return; }
     box.style.setProperty('--earpiece-beat-ms', Math.round(step.beatMs) + 'ms');
     if (labelEl) labelEl.className = 'earpiece-label' + (reduced ? '' : ' pulse');
@@ -859,8 +857,6 @@ footer a { color: var(--foot); }
       box.appendChild(a);
     }
     box.hidden = false;
-    if (decay) clearTimeout(decay);
-    if (!inReplay) decay = setTimeout(function () { hide(); schedulePoll(false); }, view.remainMs || 0);
     paintStep();
   }
   function schedulePoll(playing) {
@@ -883,6 +879,8 @@ footer a { color: var(--foot); }
     var today = chicagoDay(Date.now());
     days[chicagoDay(t)] = 1;
     days[chicagoDay(t - 36 * 3600 * 1000)] = 1;
+    // #235: a track holds until replaced or stopped, so also load the day before in case it started earlier.
+    days[chicagoDay(t - 72 * 3600 * 1000)] = 1;
     days[today] = 1;
     var list = Object.keys(days);
     Promise.all(list.map(function (day) {
@@ -940,7 +938,7 @@ footer a { color: var(--foot); }
       return;
     }
     var key = String(picked.at) + ':' + (picked.state.tick || '') + ':' + (picked.state.updatedAt || '');
-    var view = L.earpieceView(picked, t, L.EARPIECE_REPLAY_GAP_MS || 180000);
+    var view = L.earpieceView(picked, t);
     if (!view) {
       if (!box.hidden || latest) hide();
       replayKey = '';
@@ -966,7 +964,6 @@ footer a { color: var(--foot); }
       if (!inReplay) {
         inReplay = true;
         if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
-        if (decay) { clearTimeout(decay); decay = 0; }
       }
       paintReplay(t);
       replayTimer = setTimeout(watchReplay, 80);

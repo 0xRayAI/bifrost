@@ -542,11 +542,10 @@
 
 
   /* Earpiece pulse (xray#607 Pass 2). Pure view of GET /clock. No DOM, no timers. */
-  // The freshness window is the poll interval plus slack, so a steady beat stream never
-  // hides between polls (Critic Strict FIX on #213). Age is measured against the server
-  // clock (the GET /clock Date header) when the page passes it, not the viewer's clock.
+  // The current track stays until it is directly replaced by a newer POST /clock or stopped
+  // with playing: false (#235). There is no freshness timeout. Age is measured against the
+  // server clock (the GET /clock Date header) when the page passes it, not the viewer's clock.
   var EARPIECE_POLL_MS = 15000;
-  var EARPIECE_FRESH_MS = EARPIECE_POLL_MS + 5000;
   var EARPIECE_YT = /^https:\/\/youtu\.be\/[A-Za-z0-9_-]{11}$/;
   function earpieceHref(url) {
     if (typeof url !== 'string' || url.length > 128) return '';
@@ -556,14 +555,11 @@
     var at = Date.parse(dateHeader || '');
     return isFinite(at) ? at : clientNowMs;
   }
-  function earpieceView(payload, nowMs, freshMs) {
+  function earpieceView(payload, nowMs) {
     var state = payload && payload.state;
     if (!state || state.playing !== true) return null;
     var at = Date.parse(state.updatedAt || (payload && payload.updatedAt) || '');
     if (!isFinite(at)) return null;
-    var fresh = freshMs > 0 ? freshMs : EARPIECE_FRESH_MS;
-    var age = nowMs - at;
-    if (age > fresh || age < -fresh) return null;
     var accents = [];
     var src = state.syncopation && Array.isArray(state.syncopation.accents) ? state.syncopation.accents : [];
     for (var i = 0; i < src.length && accents.length < 16; i++) {
@@ -591,7 +587,6 @@
       href: href,
       title: href ? title : '',
       beatMs: beatMs,
-      remainMs: Math.max(0, fresh - Math.max(0, age)),
       positionMs: state.positionMs,
       updatedAt: state.updatedAt || (payload && payload.updatedAt) || null,
       playing: true
@@ -601,14 +596,12 @@
 
   /* Beat-by-beat cursor between GET /clock polls. Pure: no DOM, no timers. */
   var EARPIECE_PLAY_POLL_MS = 5000;
-  function earpieceStep(state, nowMs, freshMs) {
+  function earpieceStep(state, nowMs) {
     var idle = { active: false, reason: 'stopped' };
     if (!state || state.playing !== true) return idle;
     var at = Date.parse(state.updatedAt || '');
     if (!isFinite(at)) return idle;
-    var fresh = freshMs > 0 ? freshMs : EARPIECE_FRESH_MS;
     var age = nowMs - at;
-    if (age > fresh || age < -fresh) return { active: false, reason: 'stale' };
     if (age < 0) age = 0;
     var bpm = Number(state.bpm);
     if (!isFinite(bpm)) bpm = 120;
@@ -660,21 +653,19 @@
       phase: phase,
       activeAccent: activeAccent,
       accentCount: n,
-      nextStepMs: nextStepMs,
-      remainMs: Math.max(0, fresh - age)
+      nextStepMs: nextStepMs
     };
   }
 
 
-  /* Replay (#231): Earpiece state at a Replay playhead. Pure. History rows are flat earpiece_clock events. */
-  var EARPIECE_REPLAY_GAP_MS = 180000;
+  /* Replay (#231): Earpiece state at a Replay playhead. Pure. History rows are flat earpiece_clock events.
+     #235: the latest event at or before the playhead holds, however old, until a later event replaces or stops it. */
   function earpieceEventTime(ev) {
     if (!ev || typeof ev !== 'object') return NaN;
     var at = Date.parse(ev.updatedAt || ev.t_ct || '');
     return at;
   }
-  function earpieceReplayState(events, tMs, gapMs) {
-    var gap = gapMs > 0 ? gapMs : EARPIECE_REPLAY_GAP_MS;
+  function earpieceReplayState(events, tMs) {
     var best = null, bestAt = -Infinity;
     var list = Array.isArray(events) ? events : [];
     for (var i = 0; i < list.length; i++) {
@@ -685,7 +676,6 @@
       if (at >= bestAt) { best = ev; bestAt = at; }
     }
     if (!best || best.playing !== true) return null;
-    if (tMs - bestAt > gap) return null;
     var state = {
       bpm: best.bpm,
       meter: best.meter,
@@ -721,6 +711,6 @@
     activityDetail: activityDetail,
     GLYPH: GLYPH, MARK_PATH: MARK_PATH, activeSeats: activeSeats, recentItems: recentItems, BOT_IMAGES: BOT_IMAGES, BLACKOUT_UNTIL: BLACKOUT_UNTIL,
     countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow,
-    earpieceView: earpieceView, earpieceHref: earpieceHref, earpieceServerNow: earpieceServerNow, earpieceStep: earpieceStep, earpieceReplayState: earpieceReplayState, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_REPLAY_GAP_MS: EARPIECE_REPLAY_GAP_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS, EARPIECE_PLAY_POLL_MS: EARPIECE_PLAY_POLL_MS
+    earpieceView: earpieceView, earpieceHref: earpieceHref, earpieceServerNow: earpieceServerNow, earpieceStep: earpieceStep, earpieceReplayState: earpieceReplayState, EARPIECE_POLL_MS: EARPIECE_POLL_MS, EARPIECE_PLAY_POLL_MS: EARPIECE_PLAY_POLL_MS
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
