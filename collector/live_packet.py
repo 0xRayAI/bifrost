@@ -134,7 +134,7 @@ def raci_roles(value):
 CLOUD_OWNERS = frozenset({"builder", "builder-cloud", "cloud"})
 RACI_SEATS = frozenset({"mill", "near", "critic", "forge", "herald", "nibbler", "magnet", "blinky",
                        "voice", "lookout", "rivet", "dynamo", "x-growth",
-                       "sound", "video"})
+                       "sound", "video", "doodle"})
 ENG_SEAT = "forge"
 
 

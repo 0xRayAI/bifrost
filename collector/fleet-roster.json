@@ -10,6 +10,7 @@
     "magnet",
     "sound",
     "video",
+    "doodle",
     "arch1",
     "voice",
     "lookout"
@@ -29,7 +30,8 @@
   "parked": [
     "magnet",
     "sound",
-    "video"
+    "video",
+    "doodle"
   ],
   "station": [
     "forge",
@@ -49,6 +51,7 @@
     "voice": "voice",
     "lookout": "lookout",
     "sound": "sound engineer",
-    "video": "video engineer"
+    "video": "video engineer",
+    "doodle": "vector doodle & avatar engineer"
   }
 }

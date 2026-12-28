@@ -3664,7 +3664,7 @@ function applyTrackWorking(fleet, track, now) {
   f.active = Object.values(f.seats).filter(v => v.active && !v.external).length;
   return f;
 }
-const PARKED_QUEUE = new Set(['magnet', 'nibbler', 'sound', 'video']);
+const PARKED_QUEUE = new Set(['magnet', 'nibbler', 'sound', 'video', 'doodle']);
 const OPEN_ASKS = new Set(['packet', 'dispatch', 'ready', 'critic_fail', 'needs_human', 'issue_comment', 'pr_comment', 'pr_open', 'issue_open', 'comment', 'pr', 'issue']);
 function chicagoDay(ms) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
@@ -3872,7 +3872,7 @@ function governorRun(now = Date.now()) {
 // and a cloud agent's bc- id (SEAT_AGENT_MAP, or the id in the branch or comment) onto the seat.
 // The mark expires on the same clock as an open turn (TURN_OPEN_MS / LIVE_TURN_OPEN_MIN).
 const GH_WORK_KINDS = new Set(['pr_comment', 'issue_comment', 'review_comment', 'pr_review', 'review', 'pr_open', 'pr_commit', 'pr_force_push', 'push']);
-const SEAT_GIT_NAMES = ['blinky', 'critic', 'forge', 'arch1', 'herald', 'magnet', 'nibbler', 'sound', 'video'];
+const SEAT_GIT_NAMES = ['blinky', 'critic', 'forge', 'arch1', 'herald', 'magnet', 'nibbler', 'sound', 'video', 'doodle'];
 const BC_ID = /\b(bc-[a-z0-9]+(?:-[a-z0-9]+)*)\b/i;
 const ghWork = new Map();   // seat -> { at, on, t_ct }
 let loginToSeat = null;
