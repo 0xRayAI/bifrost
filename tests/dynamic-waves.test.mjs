@@ -60,6 +60,8 @@ test('HOLD, Dist HOLD, owner-gated, parked, needs_human, and tripped cards are s
   assert.equal(backlogSkipReason(held[2]), 'hold');
   assert.equal(backlogSkipReason(held[5]), 'gated');
   assert.equal(backlogSkipReason(held[6], { tripped: new Set(['acme/app#25']) }), 'needs_human');
+  assert.equal(backlogSkipReason(card(939, { title: 'OP-PROC: every HOLD must name an issue' })), '');
+  assert.equal(backlogSkipReason(card(940, { title: 'dist hold until the owner says go' })), 'hold');
   const onlyGated = replenishWaves(seed, held.slice(0, 6), [], {});
   assert.equal(onlyGated.wave, null);
   assert.equal(onlyGated.idle, true);
