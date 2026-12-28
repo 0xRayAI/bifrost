@@ -271,6 +271,8 @@ test('gated board (LIVE_PUBLIC=0): GET /clock honors the board read gate', async
     await srv.ready;
     assert.equal((await fetch(srv.base + '/clock')).status, 401);
     assert.equal((await fetch(srv.base + '/clock', { headers: bearer(K.forge) })).status, 200);
+    assert.equal((await fetch(srv.base + '/pulsar')).status, 401);
+    assert.equal((await fetch(srv.base + '/pulsar', { headers: bearer(K.forge) })).status, 200);
     assert.equal((await post(srv.base, beat(), bearer(K.sound))).status, 200);
   } finally { await stop(srv); }
 });
