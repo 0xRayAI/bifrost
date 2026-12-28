@@ -38,6 +38,19 @@ All Teleport routes require `Authorization: Bearer <seat key>` matching `SEAT_KE
 
 Bundles are stored in `$MESH_DATA_DIR/teleport` (default `/data/teleport`). The maximum size is 100 MiB; larger uploads get `413`. Bundles expire after 24 hours and are removed by a timer and on access. `TELEPORT_MAX_BYTES` and `TELEPORT_TTL_MS` can lower these limits but cannot raise them. The relay shares the board volume, so it also caps the total it holds, stored bundles plus in-flight uploads, at `TELEPORT_MAX_TOTAL_BYTES` (default 1 GiB, hard ceiling 4 GiB); an upload that would cross it gets `507`, checked on `Content-Length` before any write and again as a chunked upload streams. At most `TELEPORT_MAX_UPLOADS` uploads run at once (default 3, hard ceiling 8); more get `429`. Authenticated uploads may take up to five minutes; other routes keep the server's 30-second request timeout. Logs contain transfer metadata only.
 
+## Earpiece beat clock
+
+`GET /clock` and `POST /clock` carry the Earpiece beat clock (0xRayAI/xray#607, Pass 1). State is in memory only: the latest snapshot plus the last 32 updates. Clock ticks never write `/data` or `/history`, and never add inbox lines or fire `SEAT_WEBHOOKS`.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/clock` | `200 { ok, state, ring, wave, updatedAt }`. `?sinceTick=<n>` returns only ring entries with `tick > n`. Before the first update, `state` is `null` and `ring` is `[]`. Open in public mode; on a gated board (`LIVE_PUBLIC=0`) it needs a seat key or a session. |
+| POST | `/clock` | Records one beat. `sound`'s `SEAT_KEYS` key (either rotation key) or the owner `X-Live-Ingest` header. `200 { ok, state }`, `401` unauthenticated, `403` any other seat, `400` invalid JSON or schema, `413` over 4096 bytes. |
+
+A beat carries `bpm` (20..300), `meter` (`"4/4"`), `bar` (>= 1), `beat` (1..numerator, at most 32), `section` (`intro|verse|build|drop|break|outro`), and `playing`, plus optional `kick`, `drop`, `positionMs`, `wave` (at most 32 chars, otherwise the current board wave), and `syncopation` (`{ accents, offbeatRatio, phase }` or `{ subdivision, offbeat, accent }`). The server assigns a monotonic `tick` starting at 1; a client `clientTick` or `tick` is kept as `clientTick`. Raw audio and URL fields (`audio`, `pcm`, `wav`, `url`, `clipUrl`, `stems`) are rejected with `400`.
+
+`POST /clock` already starts the CoS timed run for a clock seat (`BIFROST_CLOCK_SEATS`, default the coordinator). That behavior is unchanged: a clock seat's `POST /clock` still starts the run, and an empty-body `POST /clock` keeps the old responses. A beat is a non-empty JSON body from `sound` or the owner.
+
 ## Tests
 
 Node 24.22.1:

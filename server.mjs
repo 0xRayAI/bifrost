@@ -38,6 +38,7 @@ import { missingHandoffs, hotfixMergeLine, isHotfixTitle, isMergeHandoff, ackMer
 import { clockStamp, writeStartAfter } from './chicago-stamp.mjs';
 import { shellVersion, SHELL_HEADER } from './shell-version.mjs';
 import { createTeleportRelay, isTeleportPath } from './teleport-relay.mjs';
+import { CLOCK_MAX_BYTES, createClock as createEarpieceClock, parseSinceTick, validateClock } from './clock.mjs';
 import { applySchedule, normalizeFleetMode, normalizeFleetRoute, scheduleBoundary, wakeAllowed } from './fleet-mode.mjs';
 import { createBatch } from './pr-batch.mjs';
 import { idsToAck, idsToAckOnClose } from './ci-clear.mjs';
@@ -5383,6 +5384,22 @@ const cookie = (val, maxAgeS) => `${COOKIE}=${val}; HttpOnly; Secure; SameSite=S
 
 // ---- routes ----
 // Teleport reuses seatOf, restricted to SEAT_KEYS bearers (including both rotation forms).
+// Earpiece clock state lives in process memory only (latest + last 32 updates).
+const earpieceClock = createEarpieceClock();
+// Current board wave for the clock, read without the dynamic-wave bookkeeping writes currentBoardWaveDetail() may do.
+function clockBoardWave() {
+  try {
+    const opts = {
+      prior: bfCards, closed: waveSeedCardSettled, tripped: trippedCards(wakeState),
+      k: dynamicWaveSize(process.env), env: process.env, deferred: deferredCards, delivery: waveDeliveryContext,
+    };
+    const seeded = nextWave(WAVE_SEED, bfCards, opts);
+    if (seeded && seeded.wave) return String(seeded.wave);
+    const out = replenishWaves(WAVE_SEED, bfCards, dynamicWaves, opts);
+    return out.wave && out.wave.wave ? String(out.wave.wave) : null;
+  } catch { return null; }
+}
+
 const teleportRelay = createTeleportRelay({
   authenticate: req => {
     const tok = bearerOf(req);
@@ -5430,6 +5447,60 @@ async function handle(req, res) {
     saveFleetMode();
     seq++; header = mergedHeader(); fullDirty = true;
     return json(req, res, 200, fleetMode);
+  }
+
+  // Earpiece beat clock (xray#607 Pass 1): in-memory only. Never enqueues inbox lines, fires wakes, or writes disk/history.
+  // POST /clock from a clock seat (CoS by default), or with an empty body, stays the existing timed-run start (unchanged auth and response).
+  if (p === '/clock') {
+    if (m === 'GET' || m === 'HEAD') {
+      if (!PUBLIC) {   // gated board: same read gate as the other board reads (seat key or session)
+        let reader = null;
+        try { reader = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+        if (!reader && !validSession(req)) return json(req, res, 401, { error: 'unauthorized' });
+      }
+      const sinceTick = parseSinceTick(url.searchParams.get('sinceTick'));
+      if (Number.isNaN(sinceTick)) return json(req, res, 400, { error: 'sinceTick must be a non-negative integer' });
+      return json(req, res, 200, earpieceClock.view({ sinceTick, wave: clockBoardWave() }));
+    }
+    if (m !== 'POST') { req.resume(); return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'GET, HEAD, POST' }); }
+    let raw;
+    let tooLarge = false;
+    try { raw = await readBody(req, CLOCK_MAX_BYTES); }
+    catch (e) {
+      if (!(e && e.code === 413)) return json(req, res, 400, { error: 'bad request' });
+      tooLarge = true;
+    }
+    // A clock seat (CoS by default) keeps the legacy timed-run start whatever body it sends, as before.
+    let legacySeat = '';
+    if (!ingestOwner(req)) { try { legacySeat = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); } }
+    if (CLOCK_SEATS.includes(legacySeat) || (!tooLarge && raw.toString('utf8').trim() === '')) {
+      if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+      let who; try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!who) return json(req, res, 401, { error: 'unauthorized' });
+      if (!CLOCK_SEATS.includes(who)) return json(req, res, 403, { error: 'not a clock seat' });
+      const now = Date.now();
+      const picture = clockPicture(now);
+      const run = clock.startFromBoard(now, picture, who);
+      if (!run) return json(req, res, 200, { ok: true, started: false, reason: picture.burnQuiet && !picture.openCards ? 'weekly burn quiet' : 'no open work' });
+      wakeRun(run); touchSeat(who);
+      seq++; header = mergedHeader(); fullDirty = true;
+      return json(req, res, 200, { ok: true, started: true, clock: run });
+    }
+
+    const owner = ingestOwner(req);
+    if (!owner) {
+      let who = '';
+      try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+      if (who !== 'sound') { req.resume(); return json(req, res, 403, { error: 'clock is sound or owner only' }); }
+    }
+    if (tooLarge) return json(req, res, 413, { error: 'too large' });
+    let d;
+    try { d = JSON.parse(raw.toString('utf8')); } catch { return json(req, res, 400, { error: 'invalid json' }); }
+    const v = validateClock(d);
+    if (!v.ok) return json(req, res, 400, { error: v.error });
+    const state = earpieceClock.record(v.value, clockBoardWave());
+    return json(req, res, 200, { ok: true, state });
   }
 
   if (p === '/pulsar' && (m === 'GET' || m === 'HEAD')) {
@@ -5729,20 +5800,6 @@ async function handle(req, res) {
     const keep = new Set(view.map(l => l.id)); touchSeat(who);
     const lines = base.filter(l => keep.has(l.id) && (!stale || settledLine(l)));
     return json(req, res, 200, { seat: who, head: head.length, backlog: Math.max(0, rows.length - head.length), lines: lines.slice(0, 1000) });
-  }
-  if (p === '/clock') {   // POST /clock: the CoS starts the same timed run the tripwire starts (BIFROST_CLOCK_SEATS keys only)
-    if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
-    let who; try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
-    req.resume();
-    if (!who) return json(req, res, 401, { error: 'unauthorized' });
-    if (!CLOCK_SEATS.includes(who)) return json(req, res, 403, { error: 'not a clock seat' });
-    const now = Date.now();
-    const picture = clockPicture(now);
-    const run = clock.startFromBoard(now, picture, who);
-    if (!run) return json(req, res, 200, { ok: true, started: false, reason: picture.burnQuiet && !picture.openCards ? 'weekly burn quiet' : 'no open work' });
-    wakeRun(run); touchSeat(who);
-    seq++; header = mergedHeader(); fullDirty = true;
-    return json(req, res, 200, { ok: true, started: true, clock: run });
   }
   const ackM = /^\/inbox\/([a-z0-9-]{2,16})\/ack$/.exec(p);
   if (ackM) {   // POST /inbox/<seat>/ack {"id"} | {"upto"} | {"stale": true} | {"all": true}: that seat's key only. stale acks up to 1000 open lines with a close or merge event, or a closed or done card. A newer head than the latest review stays. The same cap is on GET ?stale=1.
