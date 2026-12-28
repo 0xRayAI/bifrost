@@ -215,6 +215,11 @@ test('GET /avatars/forge.png is served from config/avatars without LIVE_AVATAR_D
       assert.deepEqual([...png.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], seat);
       assert.ok(png.length < 32 * 1024, seat + ' portrait stays small');
     }
+    // bifrost#211: critic.png is the v6 suited portrait, not the Nov-23 placeholder blob.
+    const critic = Buffer.from(await (await fetch(srv.base + '/avatars/critic.png')).arrayBuffer());
+    const criticSha = crypto.createHash('sha256').update(critic).digest('hex');
+    assert.notEqual(criticSha, 'f922285c0eeffa54bd645d44150b947494f367e4002ccdb89ada763526312bae', 'critic placeholder still served');
+    assert.ok(critic.length < 32 * 1024, 'critic portrait stays small');
     const missing = await fetch(srv.base + '/avatars/mill.png');
     assert.equal(missing.status, 404);
     const spec = await (await fetch(srv.base + '/fleet.js')).text();
