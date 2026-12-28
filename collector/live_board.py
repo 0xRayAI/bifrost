@@ -364,6 +364,8 @@ def issue_reply_states(evs, sha_num=None):
         if kind in ("issue_assigned", "issue_reopen"):
             if st["reply"]:
                 st["ask_t"] = t
+            st["issue_ask_t"] = t
+            st.pop("delivered_t", None)
             st["reply"] = None
             continue
         who, is_owner = _comment_author(e)
@@ -390,18 +392,28 @@ def issue_reply_states(evs, sha_num=None):
         if reassigned:
             if st["reply"]:
                 st["ask_t"] = t
+            st["issue_ask_t"] = t
+            st.pop("delivered_t", None)
             st["reply"] = None
             st["handoff_t"] = t
             continue
         if after_r and who == after_r:
             st["reply"] = {"seat": after_r, "t": t, "id": str(e.get("id") or "")}
+            if meta.get("interim"):
+                st["reply"]["interim"] = True
+            if meta.get("delivered"):
+                st["delivered_t"] = t
             continue
         # Another trusted seat or the owner asks again: a new packet, or a mention of the responsible seat.
         mentioned = card_owner.mentioned_seats(e) if e.get("mentions") else []
         if change or (after_r and after_r in mentioned):
             if st["reply"]:
                 st["ask_t"] = t
+            st["issue_ask_t"] = t
+            st.pop("delivered_t", None)
             st["reply"] = None
+        elif is_owner and meta.get("delivered"):
+            st["delivered_t"] = t
     for st in states.values():
         pk = st.pop("packet")
         st.pop("start", None)
@@ -1280,6 +1292,10 @@ def model(extra_events=None, now=None, prompts=None, held=None):
                 c["comment_handoff_t"] = rs["handoff_t"]
             if rs.get("ask_t") and not rs.get("reply"):
                 c["r_ask_t"] = rs["ask_t"]
+            if rs.get("issue_ask_t"):
+                c["issue_ask_t"] = rs["issue_ask_t"]
+            if rs.get("delivered_t"):
+                c["delivered_t"] = rs["delivered_t"]
         close_id = str(c.pop("_close_id", "") or "")
         transitions.extend(_card_transitions(c, beats, by_id, merged, explicit_close, close_id))
         if display_drop:

@@ -158,7 +158,10 @@ test('handoffPending: a delivered comment-packet handoff is not wave work until 
   assert.equal(backlogSkipReason(c1556), 'handoff');
   const acted = { ...structuredClone(c1556), r_reply: { seat: 'nibbler', t: Number(c1556.comment_handoff_t) + 1000, id: 'x' } };
   assert.equal(handoffPending(acted), false);
-  assert.equal(backlogSkipReason(acted), '');
+  // #200: the recipient's reply on a comment-deliverable request is also a standing delivery.
+  assert.equal(backlogSkipReason(acted), 'delivered');
+  const code = { ...structuredClone(acted), packet: { ...acted.packet, path: 'nibbler opens a PR -> critic review -> merge', acceptance: 'PR merged' } };
+  assert.equal(backlogSkipReason(code), '', 'after the new R replies, engineering work is wave work again');
   const plain = { ...structuredClone(c1556) };
   delete plain.comment_handoff_t;
   assert.equal(backlogSkipReason(plain), '');

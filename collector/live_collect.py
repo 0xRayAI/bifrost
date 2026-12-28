@@ -335,6 +335,40 @@ RESOLVED_RE = re.compile(r"\b(resolved|superseded|fixed (?:in|by) #\d+|nothing (
                          r"no (?:further )?action (?:needed|required)|can be closed)\b", re.I)
 
 
+# #200: a receipt that still reports a hold or remaining work does not resolve the card.
+UNFINISHED_RECEIPT_RE = re.compile(
+    r"\b(?:dist[ -]?hold|on[ -]hold|hold|held|blocked)\b"
+    r"|\b(?:work|testing|tests?|steps?)\s+(?:still\s+)?(?:remains?|remaining|owed|pending)\b"
+    r"|\bstill\s+(?:owes?|owed|open|pending|needs?)\b", re.I)
+RESOLVED_PREFIX_RE = re.compile(
+    r"(?:\b(?:not|never|isn't|wasn't|aren't|weren't|hasn't been|haven't been|will be|to be|until|unless|if|once|when)"
+    r"\s+(?:yet\s+|been\s+|fully\s+)?)$", re.I)
+
+
+def comment_resolved(body):
+    """True when an owner comment says this card itself is resolved. Code, tables and held receipts are not that."""
+    text = str(body or "").replace("’", "'")
+    lines = []
+    fence = False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith(chr(96) * 3) or stripped.startswith("~~~"):
+            fence = not fence
+            continue
+        if fence or stripped.startswith(">") or stripped.startswith("|"):
+            continue
+        lines.append(line)
+    visible = "\n".join(lines)
+    if UNFINISHED_RECEIPT_RE.search(visible):
+        return False
+    for m in RESOLVED_RE.finditer(visible):
+        before = visible[max(0, m.start() - 40):m.start()]
+        if RESOLVED_PREFIX_RE.search(before):
+            continue
+        return True
+    return False
+
+
 PROMPT_STAMP = re.compile(r"(?m)^Prompt:\s*([A-Za-z0-9][A-Za-z0-9._:-]{0,79})\s*$")
 
 
@@ -1691,6 +1725,10 @@ class RepoCollector:
             back = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
             cur = min(cur, back) if cur else cur
             self.st["etags"].pop("comments", None)
+        if not self.st["bf"].get("comments:delivered200"):   # one-time: recompute resolution and delivery flags (#200)
+            back = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cur = min(cur, back) if cur else cur
+            self.st["etags"].pop("comments", None)
         newest = self.st["cur"].get("comments")
         for cm in self.paged(c, f"/repos/{self.repo}/issues/comments", {"sort": "updated", "direction": "desc"},
                              "comments", stop=lambda x: gh_before(x.get("updated_at"), cur)):
@@ -1710,7 +1748,7 @@ class RepoCollector:
                 packet = (comment_meta.get("packet") or None) if _trusted_comment_login(login) else None
             self.put(f"{self.repo}{'#' if is_pr else '!'}{n}:comment:{cm['id']}", cm["created_at"], node(login), to, k,
                      f"{login or '?'} comment · {self.short} {'#' if is_pr else 'issue #'}{n}", cm["html_url"], n,
-                     actor=login, resolved=True if RESOLVED_RE.search(body) else None,   # flags only
+                     actor=login, resolved=True if comment_resolved(body) else None,   # flags only
                      parked=True if PARKED_COMMENT_RE.match(body) else None,
                      start_after=comment_start_after(body),
                      hold=hold, mentions=mentions(body), asks=phrase_asks(body), packet=packet,
@@ -1734,6 +1772,7 @@ class RepoCollector:
             self.st["etags"]["comments"] = self._etag_new
         if getattr(self, "_paged_status", None) in ("done", "not_modified"):
             self.st["bf"]["comments:packets193"] = True
+            self.st["bf"]["comments:delivered200"] = True
         for n, v in self.st["reviewer"].items():   # latest verdict per PR, stable id
             word = v["result"] or v["verdict"]
             kind = {"PASS": "critic_pass", "FIX": "critic_fail", "FAIL": "critic_fail", "HOLD": "critic_fail"}.get(word, "critic_recheck")

@@ -403,6 +403,21 @@ def comment_signature(body):
     return m.group(1).strip().lower() if m else ""
 
 
+_INTERIM_RE = re.compile(
+    r"^(?:(?:@?[\w-]+)[,:]?\s+)?(?:ack(?:nowledged)?\b|on it\b|working on\b|i(?:'m| am) working\b|"
+    r"looking into\b|starting\b|started\b|in progress\b|wip\b|will (?:post|send|share|write|deliver)\b|"
+    r"i(?:'ll| will) (?:post|send|share|write|deliver)\b|not (?:yet )?(?:done|delivered|posted|ready)\b|blocked\b)",
+    re.I)
+_DELIVERED_WORD = re.compile(r"\b(?:delivered|posted|shared|published|answered|provided)\b", re.I)
+_NO_WORK_OWED = re.compile(
+    r"\bno\s+(?:(?:further|more|additional)\s+)?(?:eng(?:ineering)?|code|repo(?:sitory)?)\s+(?:changes?|edits?|work|fixes?)\b"
+    r"|\bno\s+(?:further|more)\s+(?:work|action|changes?)\s+(?:is\s+)?(?:owed|needed|required)\b", re.I)
+_ACCEPTANCE_MET = re.compile(r"\bacceptance\s+(?:is\s+|was\s+)?(?:already\s+)?(?:met|satisfied|complete|completed)\b", re.I)
+_NOT_DELIVERED = re.compile(
+    r"\b(?:not|never|will be|to be|needs? to be|should be|if|unless|once)\s+(?:(?:yet|already|been|fully)\s+)*"
+    r"(?:delivered|posted|shared|published|answered|provided)\b|\bacceptance\s+(?:is\s+)?not\s+met\b", re.I)
+
+
 def comment_metadata(body):
     """Sanitized metadata kept from an issue comment. The body itself is never stored."""
     meta = {"v": 1}
@@ -414,4 +429,12 @@ def comment_metadata(body):
         meta["signed"] = signed
     if not str(body or "").strip():
         meta["empty"] = True
+    # #200: flags only. An acknowledgement is not a delivery; an explicit delivery declaration needs no Packet.
+    visible = "\n".join(ln for ln in _visible_comment_lines(body) if ln is not None and not ln.lstrip().startswith(">"))
+    visible = visible.replace("’", "'").strip()
+    if visible and len(visible) <= 400 and _INTERIM_RE.search(visible) and not _DELIVERED_WORD.search(visible):
+        meta["interim"] = True
+    if visible and not _NOT_DELIVERED.search(visible):
+        if (_DELIVERED_WORD.search(visible) and _NO_WORK_OWED.search(visible)) or _ACCEPTANCE_MET.search(visible):
+            meta["delivered"] = True
     return meta

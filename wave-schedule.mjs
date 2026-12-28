@@ -221,9 +221,17 @@ export function waveStatus(wave, cards, opts = {}) {
   return 'closed';
 }
 
+/** #200: a seeded wave ends like a dynamic wave when none of its remaining cards is actionable. */
+function seededWaveDone(wave, cards, opts) {
+  if (waveStatus(wave, cards, opts) === 'closed') return true;
+  const real = wave.cards.filter((wanted) => !isSyntheticCard(wanted));
+  if (!real.length) return false;
+  return !dynamicWaveLive({ cards: real }, cards, opts);
+}
+
 export function rankedBacklog(seed, cards, opts = {}) {
   return seedWaves(seed)
-    .filter((wave) => waveStatus(wave, cards, opts) !== 'closed')
+    .filter((wave) => !seededWaveDone(wave, cards, opts))
     .map((wave) => ({
       rank: wave.rank,
       wave: wave.id,
@@ -724,7 +732,7 @@ export function scheduleWaves(incoming, seed, opts = {}) {
   const nudgeMs = opts.nudgeMs > 0 ? opts.nudgeMs : 60 * 60000;
   const expireMs = opts.expireMs > 0 ? opts.expireMs : PLAN_EXPIRE_MS;
   const quiet = burnQuiet(opts.weeklyBurn);
-  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped, deferred: opts.deferred };
+  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped, deferred: opts.deferred, delivery: opts.delivery };
   let replenished = null;
   if (Array.isArray(opts.dynamic)) {
     replenished = replenishWaves(seed, incoming, opts.dynamic, { ...statusOpts, k: opts.k, env: opts.env, now });
@@ -890,6 +898,7 @@ export function backlogSkipReason(card, opts = {}) {
   if (tripped && key && (typeof tripped.has === 'function' ? tripped.has(key) : Array.isArray(tripped) && tripped.includes(key))) return 'needs_human';
   if (deferredBacklog(card, opts)) return 'deferred';
   if (handoffPending(card)) return 'handoff';
+  if (deliveredRequest(card, opts)) return 'delivered';
   return '';
 }
 
@@ -906,6 +915,69 @@ export function handoffPending(card) {
   if (!handoffT) return false;
   const reply = card.r_reply && typeof card.r_reply === 'object' ? Number(card.r_reply.t) || 0 : 0;
   return !(reply && reply >= handoffT);
+}
+
+// #200: a non-code request whose packet says the deliverable is a comment (or a post on this issue).
+const DELIVERY_VERB = '(?:post(?:s|ed|ing)?|deliver(?:s|ed|ing)?|shar(?:e|es|ed|ing)|writ(?:e|es|ten|ing)|drop(?:s|ped)?|leav(?:e|es)|left|provid(?:e|es|ed)|publish(?:es|ed)?|repl(?:y|ies|ied)|answer(?:s|ed)?|respond(?:s|ed)?|report(?:s|ed)?|send(?:s)?|sent)';
+const IN_COMMENT = new RegExp('\\b' + DELIVERY_VERB + '\\b[^.\\n]{0,160}?\\b(?:in|as|via|into|with|through)\\s+(?:(?:a|an|one|the|single|full|this|its)\\s+)*(?:(?:issue|github)\\s+)?comments?\\b', 'i');
+const POSTED_HERE = new RegExp('\\b' + DELIVERY_VERB + '\\s+here\\b', 'i');
+const COMMENT_ONLY = /\bcomment[ -](?:only|deliverable)\b|\bdeliverable\s*[:=]\s*(?:a\s+)?comment\b/i;
+const NO_CODE_OWED = /\b(?:no|without|zero)\s+(?:(?:a|any|new|further|more)\s+)?(?:(?:eng(?:ineering)?|code|repo(?:sitory)?)\s+(?:changes?|edits?|work|fixes?)|PRs?|pull\s+requests?|commits?|deploy(?:ment)?|merge)(?:\s+(?:is\s+|are\s+)?(?:owed|needed|required|necessary|pending|left|remaining))?\b/gi;
+const CODE_WORK = /\b(?:PRs?|pull[ -]requests?|merg(?:e|es|ed|ing)|deploy(?:s|ed|ing|ment)?|implement(?:s|ed|ing|ation)?|commit(?:s|ted)?|push(?:es|ed)?|patch(?:es|ed)?|refactor(?:s|ed)?|fix(?:es|ed|ing)?|code\s+changes?|CI\s+(?:is\s+)?green|tests?\s+(?:pass|prove|cover))\b/i;
+
+export function commentDeliverable(card) {
+  if (!card || typeof card !== 'object' || card.kind === 'pr' || card.head) return false;
+  const packet = card.packet && typeof card.packet === 'object' ? card.packet : {};
+  const text = [packet.path, packet.acceptance].filter((v) => typeof v === 'string' && v).join('\n');
+  if (!text) return false;
+  if (CODE_WORK.test(text.replace(NO_CODE_OWED, ' '))) return false;
+  const n = Number(card.number) || 0;
+  const loc = '(?:this\\s+(?:issue|card|thread)|the\\s+(?:issue|thread)|(?:[\\w.-]+(?:\\/[\\w.-]+)?)?#' + n + '(?!\\d))';
+  const onIssue = new RegExp('\\b' + DELIVERY_VERB + '\\b[^.\\n]{0,160}?\\b(?:on|in|to|under)\\s+' + loc, 'i');
+  return IN_COMMENT.test(text) || onIssue.test(text) || POSTED_HERE.test(text) || COMMENT_ONLY.test(text);
+}
+
+/** #200: a note saying the deliverable is already posted and no engineering change is owed. */
+export function deliveryNote(text) {
+  const s = String(text || '').replace(/[’]/g, "'");
+  if (!s.trim()) return false;
+  if (/\b(?:not|never|isn't|wasn't|hasn't\s+been|haven't|will\s+be|to\s+be|needs?\s+to\s+be|should\s+be|if|unless|once)\s+(?:(?:yet|already|been|fully)\s+)*(?:delivered|posted|shared|published|answered|provided|complete|completed)\b/i.test(s)) return false;
+  if (/\b(?:partially|partly)\s+(?:delivered|posted|shared)\b|\bacceptance\s+(?:is\s+)?not\s+met\b/i.test(s)) return false;
+  const delivered = /\b(?:delivered|posted|shared|published|answered|provided)\b/i.test(s);
+  const nothingOwed = /\b(?:no|nothing)\s+(?:(?:further|more|additional|remaining)\s+)?(?:(?:eng(?:ineering)?|code|repo(?:sitory)?)\s+)?(?:changes?|edits?|work|action|fixes?)?\s*(?:is\s+|are\s+)?(?:owed|needed|required|necessary|pending|remaining|remains|left)\b/i.test(s)
+    || /\bno\s+(?:(?:further|more|additional)\s+)?(?:eng(?:ineering)?|code|repo(?:sitory)?)\s+(?:changes?|edits?|work|fixes?)\b/i.test(s)
+    || /\bacceptance\s+(?:is\s+|was\s+)?(?:already\s+)?(?:met|satisfied|complete|completed)\b/i.test(s);
+  const acceptance = /\bacceptance\s+(?:is\s+|was\s+)?(?:already\s+)?(?:met|satisfied|complete|completed)\b/i.test(s);
+  return (delivered && nothingOwed) || acceptance;
+}
+
+/**
+ * #200: an open issue whose deliverable is already posted is not wave work, with or without a ## Packet handoff.
+ * Evidence: the responsible seat's standing reply on a comment-deliverable request, or an authorized note that the
+ * deliverable is posted and no engineering change is owed. A newer ask makes it wave work again.
+ * The GitHub issue itself is never closed here.
+ */
+export function deliveredRequest(card, opts = {}) {
+  if (!card || typeof card !== 'object' || card.kind === 'pr' || card.head) return false;
+  if (card.kind && card.kind !== 'issue') return false;
+  const ctx = typeof opts.delivery === 'function' ? (opts.delivery(card) || {}) : {};
+  let delivered = Math.max(Number(card.delivered_t) || 0, Number(ctx.noteT) || 0);
+  const reply = card.r_reply && typeof card.r_reply === 'object' ? card.r_reply : null;
+  if (reply && !reply.interim && commentDeliverable(card)) {
+    const packet = card.packet && typeof card.packet === 'object' ? card.packet : {};
+    const m = /(?:^|[\s,;])R\s*[=:]\s*([^\s,;]+)/i.exec(String(packet.raci || ''));
+    const raw = m ? m[1] : String(packet['next owner'] || packet.next_owner || '');
+    const want = String(raw || '').trim().split(/\s+/)[0].replace(/^[@\x60*]+|[\x60*.,;()]+$/g, '').toLowerCase();
+    const who = String(reply.seat || '').trim().toLowerCase();
+    const matches = typeof ctx.replyMatches === 'boolean' ? ctx.replyMatches : (!want || want === who || want === 'lead');
+    if (who && matches) delivered = Math.max(delivered, Number(reply.t) || 0);
+  }
+  if (!delivered) return false;
+  let ask = Math.max(Number(card.r_ask_t) || 0, Number(card.issue_ask_t) || 0, Number(ctx.askT) || 0);
+  for (const b of Array.isArray(card.beats) ? card.beats : []) {
+    if (b && String(b.what || '').toLowerCase() === 'reopened') ask = Math.max(ask, Number(b.t) || 0);
+  }
+  return ask <= delivered;
 }
 
 // #189: an issue marked deferred backlog ("Priority: backlog, after v5") is not actionable wave work.
@@ -1087,7 +1159,7 @@ function viewOf(rec) {
  */
 export function replenishWaves(seed, cards, dynamic, opts = {}) {
   const records = normalizeDynamic(dynamic);
-  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped, deferred: opts.deferred };
+  const statusOpts = { prior: opts.prior, closed: opts.closed, tripped: opts.tripped, deferred: opts.deferred, delivery: opts.delivery };
   const seeded = rankedBacklog(seed, cards, statusOpts)[0] || null;
   if (seeded) return { wave: seeded, idle: false, seeded: true, dynamic: records, changed: false };
   let changed = false;
@@ -1133,3 +1205,34 @@ export function replenishWaves(seed, cards, dynamic, opts = {}) {
   return { wave: viewOf(rec), idle: false, seeded: false, dynamic: records, changed: true };
 }
 
+
+
+/**
+ * #200: latest card progress of a held wave. The hold starts the clock; board activity notes and nudges are not
+ * card progress. Returns 0 when nothing dates the hold.
+ */
+export function waveProgressAt(holder, keys, cards, dynamic = []) {
+  if (!holder) return 0;
+  const claimed = typeof holder.claimedAt === 'number' ? holder.claimedAt : Date.parse(holder.claimedAt || '');
+  let latest = Number.isFinite(claimed) ? claimed : 0;
+  const rec = (Array.isArray(dynamic) ? dynamic : []).find((w) => w && String(w.id) === String(holder.wave));
+  if (rec) latest = Math.max(latest, Number(rec.synthesized_at) || 0);
+  for (const key of Array.isArray(keys) ? keys : []) {
+    const want = String(key || '').toLowerCase();
+    const card = (Array.isArray(cards) ? cards : []).find((c) => c && (cardKey(c) === want || keyOfCard(c) === want
+      || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
+    if (!card) continue;
+    let seen = false;
+    for (const b of Array.isArray(card.beats) ? card.beats : []) {
+      if (!b || b.nudge || b.via === 'activity') continue;
+      const what = String(b.what || '').toLowerCase();
+      if (!/^(opened|comment|owner|pushed|reviewer|review|merged|reopened|closed|ship|retest)/.test(what)) continue;
+      seen = true;
+      latest = Math.max(latest, Number(b.t) || 0);
+    }
+    if (card.r_reply && typeof card.r_reply === 'object') latest = Math.max(latest, Number(card.r_reply.t) || 0);
+    latest = Math.max(latest, Number(card.comment_handoff_t) || 0, Number(card.closed_t) || 0);
+    if (!seen && !(Array.isArray(card.beats) && card.beats.length)) latest = Math.max(latest, Number(card.last_beat_t) || 0);
+  }
+  return latest;
+}

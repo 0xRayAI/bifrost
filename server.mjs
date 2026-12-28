@@ -19,7 +19,7 @@ import { seatPresence, presentSeat, foldSeatTouch, fleetConfigOf, configuredRost
 import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateItem, workEventToItem, cardNoNudge, workItemNewer } from './source.mjs';
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
-import { acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
+import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
 import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, passPulsar, recoverPulsar, routeFallbackHold, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
@@ -1039,12 +1039,106 @@ function saveDynamicWaves() {
     fs.renameSync(tmp, DYNAMIC_WAVES_FILE());
   } catch (e) { console.log('waves: dynamic save failed ' + ((e && e.code) || 'write')); }
 }
+// #200: board delivery notes. Only the holder (current or earlier), a lead, the owner, or the card's R can release a card.
+let deliveryNotesCache = { sig: '', rows: [] };
+function deliveryBoardNotes() {
+  if (!activityReady || !Array.isArray(activity)) return [];
+  const last = activity.length ? activity[activity.length - 1] : null;
+  const sig = activity.length + ':' + actSeq + ':' + String(last && last.id || '');
+  if (deliveryNotesCache.sig === sig) return deliveryNotesCache.rows;
+  const rows = [];
+  for (const line of activity) {
+    if (!line || line.kind !== 'prompt' || typeof line.note !== 'string' || !line.note) continue;
+    if (line.by === 'server') continue;
+    const t = Date.parse(line.t_ct || '');
+    if (!Number.isFinite(t)) continue;
+    // Cheap prefilter; the per-card segment is checked below.
+    if (!/\b(?:delivered|posted|shared|published|answered|provided|acceptance)\b/i.test(line.note)) continue;
+    rows.push({ line, t });
+  }
+  deliveryNotesCache = { sig, rows };
+  return rows;
+}
+
+const NOTE_CARD_REF = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)|(?:([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?))?#(\d{1,8})\b/gi;
+function noteRefMatches(card, ref) {
+  const repo = String(card.repo || '').toLowerCase();
+  const number = Number(card.number);
+  if (ref.number !== number) return false;
+  if (!ref.repo) {
+    const same = bfCards.filter(c => c && Number(c.number) === number);
+    return new Set(same.map(c => String(c.repo || '').toLowerCase())).size <= 1;
+  }
+  if (ref.repo.includes('/')) return ref.repo === repo;
+  if (ref.repo !== repo.split('/').pop()) return false;
+  const repos = new Set(bfCards.filter(c => c && c.repo).map(c => String(c.repo).toLowerCase()).filter(r => r.split('/').pop() === ref.repo));
+  return repos.size <= 1;
+}
+function noteRefs(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(NOTE_CARD_REF)) {
+    out.push({ start: m.index, end: m.index + m[0].length, repo: String(m[1] || m[3] || '').toLowerCase(), number: Number(m[2] || m[4]) });
+  }
+  return out;
+}
+function noteDeliversCard(card, line) {
+  const text = String(line.note || '');
+  const refs = noteRefs(text);
+  if (!refs.length) {
+    const tagged = noteRefs(line.tag || '');
+    return tagged.length === 1 && noteRefMatches(card, tagged[0]) && deliveryNote(text);
+  }
+  const groups = [];
+  for (const ref of refs) {
+    const prev = groups[groups.length - 1];
+    const between = prev ? text.slice(prev.end, ref.start) : '';
+    if (prev && /^\s*(?:,|&|and|\+|\/)?\s*$/i.test(between)) {
+      prev.refs.push(ref); prev.end = ref.end;
+    } else groups.push({ start: ref.start, end: ref.end, refs: [ref] });
+  }
+  if (groups.length === 1) return groups[0].refs.some(r => noteRefMatches(card, r)) && deliveryNote(text);
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (!g.refs.some(r => noteRefMatches(card, r))) continue;
+    const segment = text.slice(g.start, i + 1 < groups.length ? groups[i + 1].start : text.length);
+    if (deliveryNote(segment)) return true;
+  }
+  return false;
+}
+function waveDeliveryContext(card) {
+  if (!card || typeof card !== 'object') return null;
+  const seat = assignedSeatOf(card);
+  const reply = card.r_reply && typeof card.r_reply === 'object' ? card.r_reply : null;
+  const ctx = { noteT: 0, askT: 0 };
+  if (reply && seat) ctx.replyMatches = canonSeat(reply.seat) === seat;
+  const notes = deliveryBoardNotes().filter(({ line }) => line.note.includes(String(card.number)) || String(line.tag || '').includes(String(card.number)));
+  if (notes.length) {
+    const allowed = new Set();
+    const add = s => { if (s) allowed.add(canonSeat(s)); };
+    add(seat); add(cosSeat()); add(operatorSeat()); add('lead'); add(ownerName());
+    if (pulsarState && pulsarState.holder) add(pulsarState.holder.seat);
+    for (const h of (pulsarState && Array.isArray(pulsarState.history) ? pulsarState.history : [])) {
+      if (!h) continue;
+      add(h.seat); add(h.picked);
+    }
+    for (const { line, t } of notes) {
+      if (t <= ctx.noteT) continue;
+      if (!allowed.has(canonSeat(line.seat))) continue;
+      if (noteDeliversCard(card, line)) ctx.noteT = t;
+    }
+  }
+  const latest = Math.max(ctx.noteT, Number(card.delivered_t) || 0, Number(reply && reply.t) || 0);
+  const askSeat = seat || (reply && reply.seat ? canonSeat(reply.seat) : '');
+  if (latest && askSeat && card.repo) ctx.askT = newerInboxAsk(card, askSeat, latest);
+  return ctx;
+}
+
 function currentBoardWaveDetail() {
   const opts = {
     prior: bfCards, closed: waveSeedCardSettled, tripped: trippedCards(wakeState),
-    k: dynamicWaveSize(process.env), env: process.env, deferred: deferredCards,
+    k: dynamicWaveSize(process.env), env: process.env, deferred: deferredCards, delivery: waveDeliveryContext,
   };
-  const seeded = nextWave(WAVE_SEED, bfCards, { prior: bfCards, closed: waveSeedCardSettled });
+  const seeded = nextWave(WAVE_SEED, bfCards, opts);
   if (seeded && seeded.wave) return { wave: String(seeded.wave), cards: Array.isArray(seeded.cards) ? seeded.cards.map(String) : [] };
   const out = replenishWaves(WAVE_SEED, bfCards, dynamicWaves, opts);
   dynamicWaves = out.dynamic;
@@ -1164,12 +1258,36 @@ function syncPulsarBridge(now = Date.now()) {
   } else {
     ackPulsarLines(review, 'confer');
   }
+  // #200: a held wave with no card progress for the tripwire window escalates once to the review seat.
+  // Same pulsar bridge and stall-fired ledger as the existing nudges; deterministic id, never repeated.
+  try {
+    const stall = waveStall(now, detail);
+    const stallId = stall && stall.stalled ? stall.id : '';
+    ackPulsarLines(review, 'stall', stallId);
+    if (stallId && review && !stallFired.has(stallId)) {
+      postPulsarLine(review, stallId, 'stall', 'pulsar stalled ' + holder.wave + ' (' + holder.seat + ')',
+        'wave ' + holder.wave + ' held by ' + holder.seat + ' has no card progress since ' + ctStamp(stall.since)
+        + ': confer or reroute; mark delivered or held cards, or reassign the remaining work');
+      stallFired.add(stallId);
+      persistStallFired();
+      console.log('pulsar: stalled wave ' + holder.wave + ' -> ' + review);
+    }
+  } catch (e) { console.log('pulsar: stall check failed ' + ((e && e.message) || 'error')); }
   const leadId = holder && !view.awaitingConfer ? 'pulsar:lead:' + holder.wave + ':' + holder.seat : '';
   for (const seat of SEAT_IDS) ackPulsarLines(seat, 'lead', leadId);
   if (leadId && SEAT_IDS.includes(holder.seat)) {
     postPulsarLine(holder.seat, leadId, 'lead', 'pulsar lead ' + holder.wave,
       'you hold the pulsar for wave ' + holder.wave + ': lead the wave and post progress on the board');
   }
+}
+
+function waveStall(now, detail) {
+  const holder = pulsarState && pulsarState.holder;
+  if (!holder || !detail || !detail.wave || String(holder.wave) !== String(detail.wave)) return null;
+  const since = waveProgressAt(holder, detail.cards, bfCards, dynamicWaves);
+  if (!since) return null;
+  const id = 'pulsar:stall:' + holder.wave + ':' + holder.seat + ':' + since;
+  return { id, since, stalled: now - since >= TRIP_MS };
 }
 
 function ingestOwner(req) {
@@ -1602,6 +1720,7 @@ function nudgeLines(now) {
     const closedCard = lineCard(l);
     if (closedCard && closedCard.state === 'closed') continue;
     if (lineHandled(seat, l)) continue;
+    if (isPulsarLine(l, 'stall')) continue;   // #200: a stalled wave escalates once
     if (closedCard && closedCard.kind === 'issue') {
       if (staleIssueWake(seat, l)) continue;
       const reply = issueReply(closedCard);
@@ -2342,7 +2461,7 @@ function waveBoard(cards, now = Date.now()) {
   const coord = cosSeat();
   return scheduleWaves(retainSeedCards(cards, bfCards, seedHold, cardIsClosed), WAVE_SEED, {
     coord, now, prior: bfCards, weeklyBurn: weeklyBurnFraction(), window: WAVE_SEED.window,
-    closed: cardIsClosed, dynamic: dynamicWaves, tripped: trippedCards(wakeState), env: process.env, deferred: deferredCards,
+    closed: cardIsClosed, dynamic: dynamicWaves, tripped: trippedCards(wakeState), env: process.env, deferred: deferredCards, delivery: waveDeliveryContext,
   });
 }
 function notePonder(card) {
@@ -2702,7 +2821,7 @@ function recoverMissedAssignments(now = Date.now()) {
     if (cardNoNudge(c) || itemClosed(c.repo, c.number)) continue;
     if (!c.repo || !Number.isInteger(Number(c.number)) || Number(c.number) < 1) continue;
     // #198: 'handoff' (delivered comment-packet handoff) only frees the wave; the new R still gets its assignment nudge.
-    const skip = backlogSkipReason(c, { closed: waveSeedCardSettled, tripped, deferred: deferredCards });
+    const skip = backlogSkipReason(c, { closed: waveSeedCardSettled, tripped, deferred: deferredCards, delivery: waveDeliveryContext });
     if (skip !== '' && skip !== 'handoff') continue;
     const seat = assignedSeatOf(c);
     if (!seat || !seatInbox[seat]) continue;
