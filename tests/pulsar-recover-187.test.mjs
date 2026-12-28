@@ -187,11 +187,11 @@ test('confer while no wave exists, then a new wave appears: the board assigns an
     assert.equal(view.holder, null, 'no RACI auto-assign (#208): ' + JSON.stringify(view));
     assert.equal(view.race.wave, 'W2');
     assert.deepEqual(view.cards, ['acme/app#186']);
-    await until(() => stored(data, 'critic').some(l => l.id === 'pulsar:race:W2'), 'race line missing ' + JSON.stringify(stored(data, 'critic')));
-    await until(() => wakeIds(sink.got).includes('critic pulsar:race:W2'), 'race wake missing ' + JSON.stringify(wakeIds(sink.got)));
+    await until(() => stored(data, 'critic').some(l => l.id === 'pulsar:race:W2:critic'), 'race line missing ' + JSON.stringify(stored(data, 'critic')));
+    await until(() => wakeIds(sink.got).includes('critic pulsar:race:W2:critic'), 'race wake missing ' + JSON.stringify(wakeIds(sink.got)));
     await sleep(800);
     for (let i = 0; i < 3; i++) { await pulsar(srv); await sleep(200); }
-    assert.equal(stored(data, 'critic').filter(l => l.id === 'pulsar:race:W2').length, 1, 'one race line');
+    assert.equal(stored(data, 'critic').filter(l => l.id === 'pulsar:race:W2:critic').length, 1, 'one race line');
   } finally {
     if (srv) await stop(srv.child);
     await sink.close();
@@ -214,7 +214,7 @@ test('restart with an existing wave and no holder recovers the holder; no work s
     assert.equal(view.wave, 'W2');
     assert.equal(view.holder, null, 'no auto-assign on restart (#208)');
     assert.equal(view.race.wave, 'W2');
-    await until(() => wakeIds(sink.got).includes('critic pulsar:race:W2'), 'race wake missing ' + JSON.stringify(wakeIds(sink.got)));
+    await until(() => wakeIds(sink.got).includes('critic pulsar:race:W2:critic'), 'race wake missing ' + JSON.stringify(wakeIds(sink.got)));
     await stop(srv.child);
 
     // No actionable work: holder null stays null and nothing is woken.

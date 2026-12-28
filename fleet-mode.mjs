@@ -28,7 +28,7 @@ function cardText(card) {
 
 export function priorityWake(card) {
   // A pulsar confer/lead line is the wave step itself: its stall nudges run in every fleet mode, like P0/P1.
-  if (/^pulsar:(confer|lead|stall|race):/.test(String(card && card.id || ''))) return true;
+  if (/^pulsar:(confer|lead|stall|race|approve):/.test(String(card && card.id || ''))) return true;
   const text = cardText(card);
   return /\bP[01]\b/.test(text) || /^hotfix:/im.test(text);
 }

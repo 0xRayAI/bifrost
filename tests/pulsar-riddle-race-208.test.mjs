@@ -27,12 +27,35 @@ const hash = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function solvePrompt(prompt) {
-  let m = /Compute \((\d+) \* (\d+)\) \+ (\d+)/.exec(prompt);
+  let m;
+  m = /Compute \((\d+) \* (\d+)\) \+ (\d+)/.exec(prompt);
   if (m) return String(Number(m[1]) * Number(m[2]) + Number(m[3]));
   m = /Compute \((\d+) \+ (\d+)\) \* (\d+)/.exec(prompt);
   if (m) return String((Number(m[1]) + Number(m[2])) * Number(m[3]));
   m = /Compute \((\d+) \* (\d+)\) - (\d+)/.exec(prompt);
   if (m) return String(Number(m[1]) * Number(m[2]) - Number(m[3]));
+  m = /find the integer x, 0 <= x < (\d+), such that \((\d+) \* x \+ (\d+)\) mod (\d+) = (\d+)/.exec(prompt);
+  if (m) {
+    const mod = Number(m[4]);
+    for (let x = 0; x < mod; x++) if ((Number(m[2]) * x + Number(m[3])) % mod === Number(m[5])) return String(x);
+  }
+  m = /the sequence (\d+), (\d+), (\d+), (\d+), \?/.exec(prompt);
+  if (m) {
+    const s = [1, 2, 3, 4].map((i) => Number(m[i]));
+    const d = s[1] - s[0];
+    if (s[2] - s[1] === d && s[3] - s[2] === d) return String(s[3] + d);
+    return String(s[3] * (s[1] / s[0]));
+  }
+  m = /compute (\d+) XOR (\d+)/.exec(prompt);
+  if (m) return String(Number(m[1]) ^ Number(m[2]));
+  m = /compute \((\d+) AND (\d+)\) \+ \((\d+) OR (\d+)\)/.exec(prompt);
+  if (m) return String((Number(m[1]) & Number(m[2])) + (Number(m[3]) | Number(m[4])));
+  m = /token ([A-Z0-9]+)\. Read the characters at 1-based positions (\d+), (\d+), (\d+)/.exec(prompt);
+  if (m) return [2, 3, 4].map((i) => m[1][Number(m[i]) - 1]).join('');
+  m = /find the integer n, 0 <= n < (\d+), such that n mod (\d+) = (\d+) and n mod (\d+) = (\d+)/.exec(prompt);
+  if (m) {
+    for (let n = 0; n < Number(m[1]); n++) if (n % Number(m[2]) === Number(m[3]) && n % Number(m[4]) === Number(m[5])) return String(n);
+  }
   throw new Error('cannot solve prompt: ' + prompt);
 }
 
@@ -152,19 +175,20 @@ test('claimPulsar enforces correct answer, lockout eligibility, and rejects wron
   assert.match(locked.error, /locked/i);
   assert.equal(locked.state.holder, null);
 
-  // Eligible seat with correct answer (with extra whitespace) wins!
+  // Eligible seat with correct answer (with extra whitespace) solves; holder waits for Dynamo.
   const win = claimPulsar(opened.state, { seat: 'critic', answer: '  42  ', now: now + 300, currentWave: 'W14' });
   assert.equal(win.ok, true);
   assert.equal(win.status, 200);
-  assert.equal(win.state.holder.seat, 'critic');
-  assert.equal(win.state.holder.wave, 'W14');
+  assert.equal(win.state.holder, null, 'solve does not flip holder before Dynamo approves');
+  assert.equal(win.state.pendingTransfer.to, 'critic');
+  assert.equal(win.state.pendingTransfer.status, 'pending_dynamo');
   assert.equal(win.state.race.winner, 'critic');
 
   // Late / duplicate claim from another seat rejected (409).
   const late = claimPulsar(win.state, { seat: 'forge', answer: '42', now: now + 400, currentWave: 'W14' });
   assert.equal(late.ok, false);
   assert.equal(late.status, 409);
-  assert.equal(late.state.holder.seat, 'critic');
+  assert.equal(late.state.holder, null);
 
   // Duplicate claim from winner rejected (409).
   const dup = claimPulsar(win.state, { seat: 'critic', answer: '42', now: now + 500, currentWave: 'W14' });
@@ -206,7 +230,7 @@ function sinkServer() {
 function startServer(dataDir, { sinkUrl, keys, ingest, seedFile, extraEnv = {} }) {
   const port = 27000 + Math.floor(Math.random() * 15000);
   const webhooks = {};
-  for (const s of ['forge', 'critic', 'voice']) webhooks[s] = { url: sinkUrl + '/' + s };
+  for (const s of ['forge', 'critic', 'voice', 'dynamo']) webhooks[s] = { url: sinkUrl + '/' + s };
   const child = spawn(process.execPath, ['server.mjs'], {
     cwd: ROOT,
     env: {
@@ -288,6 +312,7 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     forge: 'forge-' + crypto.randomBytes(8).toString('hex'),
     critic: 'critic-' + crypto.randomBytes(8).toString('hex'),
     voice: 'voice-' + crypto.randomBytes(8).toString('hex'),
+    dynamo: 'dynamo-' + crypto.randomBytes(8).toString('hex'),
   };
   const ingest = crypto.randomBytes(16).toString('hex');
   fs.mkdirSync(path.join(data, 'live'), { recursive: true });
@@ -333,9 +358,9 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     assert.equal('answer' in v1.race, false);
 
     await sleep(300);
-    assert.equal(allRaceLines(data).length, 1, 'exactly one race inbox line per open wave: ' + JSON.stringify(allRaceLines(data)));
-    assert.equal(allRaceLines(data)[0].line.id, 'pulsar:race:W14');
-    assert.equal(allRaceWakes(sink.got).length, 1, 'exactly one race wake per open wave: ' + JSON.stringify(allRaceWakes(sink.got)));
+    // Critic Strict #1: one race line per eligible table seat (voice is locked out, so forge + critic).
+    assert.deepEqual(allRaceLines(data).map((x) => x.line.id).sort(), ['pulsar:race:W14:critic', 'pulsar:race:W14:forge'], 'one race line per eligible seat: ' + JSON.stringify(allRaceLines(data)));
+    assert.deepEqual(allRaceWakes(sink.got).map((x) => x.id).sort(), ['pulsar:race:W14:critic', 'pulsar:race:W14:forge'], 'one race wake per eligible seat: ' + JSON.stringify(allRaceWakes(sink.got)));
 
     const answer = solvePrompt(v1.race.prompt);
 
@@ -371,8 +396,9 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     });
     const winBody = await win.json();
     assert.equal(win.status, 200, JSON.stringify(winBody));
-    assert.equal(winBody.holder.seat, 'critic');
-    assert.equal(winBody.holder.wave, 'W14');
+    assert.equal(winBody.holder, null, 'solve waits for Dynamo approval');
+    assert.equal(winBody.pendingTransfer.to, 'critic');
+    assert.equal(winBody.pendingTransfer.kind, 'race');
     assert.equal(winBody.race.winner, 'critic');
     assert.equal(winBody.race.open, false);
 
@@ -384,6 +410,21 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     });
     assert.equal(late.status, 409);
 
+    // No lead before Dynamo votes; Dynamo gets one approve line.
+    await sleep(300);
+    assert.equal(storedLines(data, 'critic').some((l) => l.id === 'pulsar:lead:W14:critic'), false);
+    const tid = winBody.pendingTransfer.id;
+    assert.equal(storedLines(data, 'dynamo').filter((l) => l.id === 'pulsar:approve:W14:' + tid).length, 1, JSON.stringify(storedLines(data, 'dynamo')));
+    const vote = await fetch(srv.base + '/pulsar/approve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + keys.dynamo, 'content-type': 'application/json' },
+      body: JSON.stringify({ approve: true, transferId: tid }),
+    });
+    const voteBody = await vote.json();
+    assert.equal(vote.status, 200, JSON.stringify(voteBody));
+    assert.equal(voteBody.holder.seat, 'critic');
+    assert.equal(voteBody.holder.wave, 'W14');
+    assert.equal(voteBody.pendingTransfer, null);
     // Winner receives pulsar:lead:W14:critic
     await sleep(300);
     assert.ok(storedLines(data, 'critic').some((l) => l.id === 'pulsar:lead:W14:critic'));
@@ -401,6 +442,7 @@ test('HTTP E2E: POST /pulsar/confer opens a fresh riddle race for the next wave 
     forge: 'forge-' + crypto.randomBytes(8).toString('hex'),
     critic: 'critic-' + crypto.randomBytes(8).toString('hex'),
     voice: 'voice-' + crypto.randomBytes(8).toString('hex'),
+    dynamo: 'dynamo-' + crypto.randomBytes(8).toString('hex'),
   };
   const ingest = crypto.randomBytes(16).toString('hex');
   fs.mkdirSync(path.join(data, 'live'), { recursive: true });
@@ -442,7 +484,7 @@ test('HTTP E2E: POST /pulsar/confer opens a fresh riddle race for the next wave 
     assert.ok(confBody.race && confBody.race.open === true && confBody.race.wave === 'W15');
 
     await sleep(300);
-    assert.equal(allRaceLines(data).filter((x) => x.line.id === 'pulsar:race:W15').length, 1);
+    assert.ok(allRaceLines(data).some((x) => x.line.id === 'pulsar:race:W15:forge'), JSON.stringify(allRaceLines(data)));
 
     // forge (lower score, not RACI R) solves the riddle via POST /pulsar/claim and wins W15!
     const ans = solvePrompt(confBody.race.prompt);
@@ -453,8 +495,17 @@ test('HTTP E2E: POST /pulsar/confer opens a fresh riddle race for the next wave 
     });
     const claimBody = await claim.json();
     assert.equal(claim.status, 200, JSON.stringify(claimBody));
-    assert.equal(claimBody.holder.seat, 'forge');
-    assert.equal(claimBody.holder.wave, 'W15');
+    assert.equal(claimBody.holder, null, 'solve waits for Dynamo approval');
+    assert.equal(claimBody.pendingTransfer.to, 'forge');
+    const vote2 = await fetch(srv.base + '/pulsar/approve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + keys.dynamo, 'content-type': 'application/json' },
+      body: JSON.stringify({ approve: true }),
+    });
+    const vote2Body = await vote2.json();
+    assert.equal(vote2.status, 200, JSON.stringify(vote2Body));
+    assert.equal(vote2Body.holder.seat, 'forge');
+    assert.equal(vote2Body.holder.wave, 'W15');
   } finally {
     await stopServer(srv.child);
     await sink.close();

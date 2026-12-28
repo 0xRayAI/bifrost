@@ -223,7 +223,7 @@ test('pre-closed seed issues absent from the board are reconciled, replenish W6,
     assert.equal(confer.status, 200, JSON.stringify(body));
     assert.equal(body.holder, null, 'confer opens riddle race (#208): ' + JSON.stringify(body));
     assert.ok(body.race && body.race.open === true && body.race.wave === 'W6', JSON.stringify(body));
-    const raceId = 'pulsar:race:W6';
+    const raceId = 'pulsar:race:W6:critic';
     await until(() => stored(data, 'critic').some(l => l.id === raceId), 'race line missing\n' + JSON.stringify(stored(data, 'critic')));
     await until(() => wakeIds(sink.got, 'critic').includes(raceId), 'race webhook missing\n' + JSON.stringify(sink.got));
   } finally {
