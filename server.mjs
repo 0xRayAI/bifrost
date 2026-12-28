@@ -1210,9 +1210,12 @@ function assignedSeatOf(card) {
   const seat = (r && r !== 'lead' ? r : '') || seatIdOf(packet['next owner'] || packet.next_owner || '');
   return seat && seat !== 'lead' && SEAT_IDS.includes(seat) && seatInbox[seat] ? seat : '';
 }
+// Last board wave seen by syncPulsarBridge, cached for the Earpiece clock.
+let clockSeenWave = null;
 function syncPulsarBridge(now = Date.now()) {
   const detail = currentBoardWaveDetail();
   const wave = detail.wave;
+  clockSeenWave = wave == null ? null : String(wave);
   // #187: a wave with actionable work and nobody holding the pulsar gets a holder here, on the same tick the
   // bridge already runs on (evalNudges, card reconciliation, GET /pulsar, pulsar POSTs). Clean IDLE (no wave) assigns nobody.
   // #189: the working seats (forge, critic, voice) are on the table even while a wave is held, so hammer and
@@ -5386,18 +5389,12 @@ const cookie = (val, maxAgeS) => `${COOKIE}=${val}; HttpOnly; Secure; SameSite=S
 // Teleport reuses seatOf, restricted to SEAT_KEYS bearers (including both rotation forms).
 // Earpiece clock state lives in process memory only (latest + last 32 updates).
 const earpieceClock = createEarpieceClock();
-// Current board wave for the clock, read without the dynamic-wave bookkeeping writes currentBoardWaveDetail() may do.
+// Last board wave seen by syncPulsarBridge. The clock reads this cache (or the pulsar holder's wave) and never
+// runs nextWave/replenishWaves itself, so a beat POST or clock GET does no wave bookkeeping.
 function clockBoardWave() {
-  try {
-    const opts = {
-      prior: bfCards, closed: waveSeedCardSettled, tripped: trippedCards(wakeState),
-      k: dynamicWaveSize(process.env), env: process.env, deferred: deferredCards, delivery: waveDeliveryContext,
-    };
-    const seeded = nextWave(WAVE_SEED, bfCards, opts);
-    if (seeded && seeded.wave) return String(seeded.wave);
-    const out = replenishWaves(WAVE_SEED, bfCards, dynamicWaves, opts);
-    return out.wave && out.wave.wave ? String(out.wave.wave) : null;
-  } catch { return null; }
+  if (clockSeenWave != null) return String(clockSeenWave);
+  const held = pulsarState && pulsarState.holder && pulsarState.holder.wave;
+  return held ? String(held) : null;
 }
 
 const teleportRelay = createTeleportRelay({

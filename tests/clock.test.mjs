@@ -103,12 +103,12 @@ function chunkedPost(base, tok, bytes) {
   });
 }
 
-test('POST /clock accepts the steady shape and both syncopation shapes', async () => {
+test('POST /clock accepts the steady shape and the accents syncopation shape', async () => {
   const srv = start();
   try {
     await srv.ready;
     const h = bearer(K.sound);
-    for (const b of [beat(), beat({ syncopation: { accents: [0, 0.5, 1], offbeatRatio: 0.25, phase: 0 } }), beat({ syncopation: { subdivision: '8n', offbeat: true, accent: 0.7 } }), beat({ meter: '7/8', beat: 7 })]) {
+    for (const b of [beat(), beat({ syncopation: { accents: [0, 0.5, 1], offbeatRatio: 0.25, phase: 0 } }), beat({ meter: '7/8', beat: 7 })]) {
       assert.equal((await post(srv.base, b, h)).status, 200, JSON.stringify(b));
     }
     assert.equal((await post(srv.base, beat({ meter: '7/8', beat: 8 }), h)).status, 400);
@@ -195,6 +195,7 @@ test('POST /clock rejects invalid payloads with 400', async () => {
       beat({ syncopation: { accents: [0, 1.5], offbeatRatio: 0, phase: 0 } }),
       beat({ syncopation: { accents: Array(17).fill(0.5), offbeatRatio: 0, phase: 0 } }),
       beat({ syncopation: { accents: [0.5], offbeatRatio: 2, phase: 0 } }),
+      beat({ syncopation: { subdivision: '8n', offbeat: true, accent: 0.7 } }),
       beat({ syncopation: { subdivision: '8n', offbeat: 'no', accent: 0.5 } }),
       beat({ syncopation: 'swing' }),
       beat({ audio: 'AAAA' }),
@@ -208,7 +209,7 @@ test('POST /clock rejects invalid payloads with 400', async () => {
     }
     const g = await (await fetch(srv.base + '/clock')).json();
     assert.equal(g.state, null, 'rejected payloads never change state');
-    const ok = await post(srv.base, beat({ clientTick: 7, positionMs: 0, drop: true, wave: 'W13', syncopation: { subdivision: '16n', offbeat: false, accent: 1 } }), h);
+    const ok = await post(srv.base, beat({ clientTick: 7, positionMs: 0, drop: true, wave: 'W13', syncopation: { accents: [1, 0, 0.5, 0], offbeatRatio: 0.25, phase: 0.5 } }), h);
     assert.equal(ok.status, 200);
     assert.equal(ok.json.state.clientTick, 7);
     assert.equal(ok.json.state.tick, 1, 'server tick stays server-monotonic');
@@ -238,20 +239,20 @@ test('ring caps at 32, sinceTick filters, and clock ticks write no inbox, wake, 
   try {
     await srv.ready;
     const before = snapshot(srv.data);
-    for (let i = 1; i <= 40; i++) {
+    for (let i = 1; i <= 50; i++) {
       const r = await post(srv.base, beat({ bar: i, beat: (i % 4) + 1 }), bearer(i % 2 ? K.sound : K.sound2));
       assert.equal(r.status, 200);
       assert.equal(r.json.state.tick, i);
     }
     const g = await (await fetch(srv.base + '/clock')).json();
     assert.equal(g.ring.length, 32);
-    assert.equal(g.ring[0].tick, 9);
-    assert.equal(g.ring[31].tick, 40);
-    assert.equal(g.state.tick, 40);
-    assert.equal(g.state.bar, 40);
-    const s = await (await fetch(srv.base + '/clock?sinceTick=37')).json();
-    assert.deepEqual(s.ring.map(e => e.tick), [38, 39, 40]);
-    const none = await (await fetch(srv.base + '/clock?sinceTick=40')).json();
+    assert.equal(g.ring[0].tick, 19);
+    assert.equal(g.ring[31].tick, 50);
+    assert.equal(g.state.tick, 50);
+    assert.equal(g.state.bar, 50);
+    const s = await (await fetch(srv.base + '/clock?sinceTick=47')).json();
+    assert.deepEqual(s.ring.map(e => e.tick), [48, 49, 50]);
+    const none = await (await fetch(srv.base + '/clock?sinceTick=50')).json();
     assert.deepEqual(none.ring, []);
     assert.equal((await fetch(srv.base + '/clock?sinceTick=abc')).status, 400);
     await new Promise(r => setTimeout(r, 500));

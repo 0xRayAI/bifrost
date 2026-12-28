@@ -30,17 +30,12 @@ function forbiddenKey(v, depth = 0) {
 
 function checkSyncopation(s) {
   if (!isObj(s)) return fail('syncopation must be an object');
-  if ('accents' in s || 'offbeatRatio' in s || 'phase' in s) {
-    if (!Array.isArray(s.accents) || s.accents.length > 16) return fail('syncopation.accents must be an array of at most 16');
-    if (!s.accents.every(unit)) return fail('syncopation.accents values must be in [0, 1]');
-    if (!unit(s.offbeatRatio)) return fail('syncopation.offbeatRatio must be in [0, 1]');
-    if (!unit(s.phase)) return fail('syncopation.phase must be in [0, 1]');
-    return { ok: true, value: { accents: s.accents.slice(), offbeatRatio: s.offbeatRatio, phase: s.phase } };
-  }
-  if (typeof s.subdivision !== 'string' || !s.subdivision || s.subdivision.length > 16) return fail('syncopation.subdivision must be a string of 1..16 chars');
-  if (typeof s.offbeat !== 'boolean') return fail('syncopation.offbeat must be boolean');
-  if (!unit(s.accent)) return fail('syncopation.accent must be in [0, 1]');
-  return { ok: true, value: { subdivision: s.subdivision, offbeat: s.offbeat, accent: s.accent } };
+  if ('subdivision' in s || 'offbeat' in s || 'accent' in s) return fail('syncopation must be { accents, offbeatRatio, phase }');
+  if (!Array.isArray(s.accents) || s.accents.length > 16) return fail('syncopation.accents must be an array of at most 16');
+  if (!s.accents.every(unit)) return fail('syncopation.accents values must be in [0, 1]');
+  if (!unit(s.offbeatRatio)) return fail('syncopation.offbeatRatio must be in [0, 1]');
+  if (!unit(s.phase)) return fail('syncopation.phase must be in [0, 1]');
+  return { ok: true, value: { accents: s.accents.slice(), offbeatRatio: s.offbeatRatio, phase: s.phase } };
 }
 
 // Validate one POST /clock payload. Returns { ok: true, value } with only the known fields, or { ok: false, error }.
