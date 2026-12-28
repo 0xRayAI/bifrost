@@ -3030,7 +3030,11 @@ function routeDownCards(now) {
     if (!card || card.pinned || card.waiting || card.state !== 'live') continue;
     if (issueReply(card, now)) continue;
     const from = owningSeat(card) || seatIdOf(card.owner);
-    if (!from || !seatDown(from, now)) continue;
+    if (!from) continue;
+    // Quiet presence (no board activity for WINDOW_MIN) is not a down seat, same as #189 for stall nudges.
+    // A quiet critic with a healthy webhook kept its review cards rerouted to forge (the PR author).
+    // Only a seat that marked itself offline, or whose webhook is unreachable, reroutes.
+    if (!forcedOffline(from, now) && !seatUnreachable(from)) continue;
     const next = liveSeat(from, now);
     if (!next || next === from) continue;
     if (offerRouteLine(card, from, next, now)) changed = true;
