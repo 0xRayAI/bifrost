@@ -9,6 +9,7 @@
     "herald",
     "magnet",
     "sound",
+    "video",
     "arch1",
     "voice",
     "lookout"
@@ -27,7 +28,8 @@
   ],
   "parked": [
     "magnet",
-    "sound"
+    "sound",
+    "video"
   ],
   "station": [
     "forge",
@@ -46,6 +48,7 @@
     "herald": "outreach",
     "voice": "voice",
     "lookout": "lookout",
-    "sound": "sound engineer"
+    "sound": "sound engineer",
+    "video": "video engineer"
   }
 }
