@@ -228,6 +228,8 @@ test('HTTP pulsar read is open, mutations require auth, and a free pass round-tr
   const srv = start(data, {
     INGEST_SECRET: ingest,
     SEAT_KEYS: JSON.stringify({ critic: hash(criticKey), blinky: hash(blinkyKey), forge: hash(forgeKey), dynamo: hash(dynamoKey) }),
+    // Dynamo votes only with a key and a wake path (Critic Strict FIX review 6530820137 #1).
+    SEAT_WEBHOOKS: JSON.stringify({ dynamo: { url: 'http://127.0.0.1:9/dynamo' } }), WAKE_KEY_DYNAMO: 'kd',
   });
   try {
     await srv.ready;

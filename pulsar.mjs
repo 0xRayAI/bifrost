@@ -270,6 +270,31 @@ function pendingOf(state) {
   return p && typeof p === 'object' && p.id && p.status === 'pending_dynamo' ? p : null;
 }
 
+/**
+ * Critic Strict FIX (review 6530820137) #2: a transfer proposed in a wave that has closed is expired, recorded in
+ * history, and cleared, so the next wave gets its Blastr Run and a late vote cannot crown a stale wave.
+ * Returns the expired transfer, or null when nothing changed.
+ */
+function expireStalePending(state, currentWave, now) {
+  const p = pendingOf(state);
+  if (!p || !currentWave || String(p.wave) === String(currentWave)) return null;
+  note(state, { kind: 'transfer_expired', transferId: p.id, seat: p.to, from: p.from || null, wave: p.wave, raceId: p.raceId || null, reason: 'wave closed', nextWave: String(currentWave), at: iso(now) });
+  state.pendingTransfer = null;
+  if (state.race && String(state.race.wave) === String(p.wave)) state.race = null;
+  return p;
+}
+
+/**
+ * Critic Strict FIX (review 6530820137) #1: with no Dynamo approver configured (no dynamo seat key or no dynamo wake),
+ * nobody can vote, so a transfer applies directly instead of parking as pending forever. The receipt says why.
+ */
+function directTransfer(state, { wave, to, kind, raceId, now }) {
+  give(state, to, wave, now);
+  if (kind === 'pass' && state.race && !state.race.winner) state.race = null;
+  rotateAlgo(state);
+  note(state, { kind: 'transfer_direct', seat: to, wave: String(wave || ''), raceId: raceId || null, transferKind: kind, reason: 'no dynamo approver configured', at: iso(now) });
+}
+
 function proposeTransfer(state, { wave, from, to, kind, raceId, now }) {
   const t = {
     id: 'xfer:' + crypto.randomBytes(6).toString('hex'),
@@ -348,7 +373,7 @@ export function holderActive(state, currentWave) {
   return !!(state.holder && currentWave && state.holder.wave === currentWave);
 }
 
-export function viewPulsar(state, { now = Date.now(), currentWave = null } = {}) {
+export function viewPulsar(state, { now = Date.now(), currentWave = null, approver = null } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   const order = rankEligible(next, { now });
@@ -373,6 +398,7 @@ export function viewPulsar(state, { now = Date.now(), currentWave = null } = {})
     awaitingConfer: !!(next.holder && !holderActive(next, currentWave)),
     race: viewRace(next.race, next.holder, currentWave, pendingOf(next)),
     pendingTransfer: viewPending(pendingOf(next)),
+    ...(approver ? { approver } : {}),
     order,
     next: order.length ? order[0].seat : null,
     table: next.table,
@@ -390,12 +416,13 @@ export function viewPulsar(state, { now = Date.now(), currentWave = null } = {})
 export function openRiddleRace(state, { now = Date.now(), currentWave = null, seed, riddle, generator } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
-  if (next.holder || !currentWave) return { changed: false, state: next, race: next.race || null };
+  const expired = !next.holder && expireStalePending(next, currentWave, now);
+  if (next.holder || !currentWave) return { changed: !!expired, state: next, race: next.race || null };
   // A transfer awaiting Dynamo's vote holds the board: no fresh Blastr Run until Dynamo decides.
-  if (pendingOf(next)) return { changed: false, state: next, race: next.race || null };
+  if (pendingOf(next)) return { changed: !!expired, state: next, race: next.race || null };
   const w = String(currentWave);
   if (next.race && !next.race.winner && String(next.race.wave) === w) {
-    return { changed: false, state: next, race: next.race };
+    return { changed: !!expired, state: next, race: next.race };
   }
   const race = makeRace(next, w, now, { seed, riddle, generator });
   next.race = race;
@@ -416,9 +443,10 @@ export function recoverPulsar(state, { now = Date.now(), currentWave = null, see
  * #208: Claim an open riddle race by submitting the correct answer.
  * Enforces seat eligibility / lockouts and rejects wrong, late, or duplicate claims.
  */
-export function claimPulsar(state, { seat, answer, raceId = '', now = Date.now(), currentWave = null } = {}) {
+export function claimPulsar(state, { seat, answer, raceId = '', now = Date.now(), currentWave = null, approver = true } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
+  expireStalePending(next, currentWave, now);
   const id = String(seat || '').trim().toLowerCase();
   if (!id || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(id)) {
     return { ok: false, status: 400, error: 'seat required', state: next };
@@ -466,14 +494,21 @@ export function claimPulsar(state, { seat, answer, raceId = '', now = Date.now()
   // Blaze 2026-12-28: a correct solve does not flip the holder. It proposes a transfer that Dynamo must approve.
   next.race.winner = id;
   next.race.wonAt = iso(now);
+  if (!approver) {
+    const raceWave = next.race.wave, rid = next.race.id;
+    note(next, { kind: 'claim', seat: id, wave: raceWave, raceId: rid, pending: null, at: iso(now) });
+    directTransfer(next, { wave: raceWave, to: id, kind: 'race', raceId: rid, now });
+    return { ok: true, status: 200, state: next, pendingTransfer: null, direct: true };
+  }
   const t = proposeTransfer(next, { wave: next.race.wave, from: null, to: id, kind: 'race', raceId: next.race.id, now });
   note(next, { kind: 'claim', seat: id, wave: next.race.wave, raceId: next.race.id, transferId: t.id, pending: 'dynamo', at: iso(now) });
   return { ok: true, status: 200, state: next, pendingTransfer: viewPending(t) };
 }
 
-export function passPulsar(state, { seat, wave, now = Date.now(), by = '' } = {}) {
+export function passPulsar(state, { seat, wave, now = Date.now(), by = '', approver = true } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
+  expireStalePending(next, wave, now);
   const id = String(seat || '').trim().toLowerCase();
   if (!id || /\s/.test(id) || id.length > 40) return { ok: false, status: 400, error: 'seat required', state: next };
   if (next.holder) return { ok: false, status: 409, error: 'pulsar is held', state: next };
@@ -487,6 +522,11 @@ export function passPulsar(state, { seat, wave, now = Date.now(), by = '' } = {}
     row.lastHeldAt = null;
   }
   if (isLocked(row, now)) return { ok: false, status: 409, error: 'seat is locked out', state: next };
+  if (!approver) {
+    note(next, { kind: 'pass', seat: id, wave, by: by || null, at: iso(now), onboarded: !existed, pending: null });
+    directTransfer(next, { wave, to: id, kind: 'pass', raceId: null, now });
+    return { ok: true, status: 200, state: next, pendingTransfer: null, direct: true };
+  }
   // Blaze 2026-12-28: every Pulsar pass is an external Dynamo vote. The holder flips only on Dynamo approval.
   const t = proposeTransfer(next, { wave, from: null, to: id, kind: 'pass', raceId: next.race && !next.race.winner ? next.race.id : null, now });
   note(next, { kind: 'pass', seat: id, wave, by: by || null, at: iso(now), onboarded: !existed, transferId: t.id, pending: 'dynamo' });
@@ -554,6 +594,8 @@ export function approvePulsarTransfer(state, { approve, transferId = '', reason 
   const next = clone(state);
   settleLockouts(next, now);
   if (typeof approve !== 'boolean') return { ok: false, status: 400, error: 'approve must be true or false', state: next };
+  const stale = expireStalePending(next, currentWave, now);
+  if (stale) return { ok: false, status: 409, error: 'transfer expired: its wave closed', state: next, expired: viewPending(stale) };
   const pending = pendingOf(next);
   if (!pending) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval', state: next };
   const want = String(transferId || '').trim();

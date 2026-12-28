@@ -118,12 +118,12 @@ async function scenario({ closed, holder, webhooks = true, extra = {} }, fn) {
   const sink = await sinkServer();
   const keys = { critic: 'critic-' + crypto.randomBytes(6).toString('hex'), voice: 'voice-' + crypto.randomBytes(6).toString('hex'), forge: 'forge-' + crypto.randomBytes(6).toString('hex'), dynamo: 'dynamo-' + crypto.randomBytes(6).toString('hex') };
   const ingest = crypto.randomBytes(32).toString('hex');
-  const hooks = webhooks ? { critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' } } : { forge: { url: sink.url + '/forge' } };
+  const hooks = webhooks ? { critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } } : { forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } };
   const srv = start(data, {
     INGEST_SECRET: ingest, BIFROST_WAVE_SEED: seedFile,
     SEAT_KEYS: JSON.stringify(Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, hash(v)]))),
     SEAT_WEBHOOKS: JSON.stringify(hooks),
-    WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf',
+    WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf', WAKE_KEY_DYNAMO: 'kd',
     ...extra,
   });
   try {

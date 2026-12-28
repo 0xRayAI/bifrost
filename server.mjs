@@ -450,6 +450,14 @@ function wakeSlot() { const now = Date.now(), at = Math.max(now, wakeNextSlot); 
 // Blaze 2026-12-28: Dynamo votes externally on every Pulsar transfer (declared before webhook loading).
 const DYNAMO_SEAT = 'dynamo';
 const inboxSeatOk = (seat) => SEAT_IDS.includes(seat) || seat === DYNAMO_SEAT;
+// Critic Strict FIX (review 6530820137) #1: Dynamo can vote only with a seat key and a wake path. Without both, Pulsar
+// transfers apply directly (receipt transfer_direct) and /healthz + GET /pulsar say so. Booleans only, never values.
+function pulsarApprover() {
+  const key = !!SEAT_KEY_HASH[DYNAMO_SEAT];
+  const wake = !!SEAT_WEBHOOKS[DYNAMO_SEAT];   // called at request time, after SEAT_WEBHOOKS loads
+  return { seat: DYNAMO_SEAT, key, wake, mode: key && wake ? 'dynamo' : 'direct' };
+}
+const dynamoVotes = () => pulsarApprover().mode === 'dynamo';
 function loadSeatWebhooks() {
   const raw = process.env.SEAT_WEBHOOKS;
   if (!raw) return {};
@@ -1226,7 +1234,7 @@ function syncPulsarBridge(now = Date.now()) {
   }
   // Missed-assignment recovery rides the same bridge tick (GET /pulsar, reconciliation, evalNudges).
   try { recoverMissedAssignments(now); } catch (e) { console.log('nudge: missed assignment failed ' + ((e && e.message) || 'error')); }
-  const view = viewPulsar(pulsarState, { now, currentWave: wave });
+  const view = viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() });
   const review = pulsarReviewSeat();
   const holder = view.holder;
   if (view.awaitingConfer && holder) {
@@ -4539,7 +4547,7 @@ function healthBody() {   // public: counts, times, ages (s), version, sha, and 
     cards_behind: behind, stale_status: staleStatus,
     last_tick: passAt ? new Date(passAt).toISOString() : null, stalled,
     history_ready: historyState.ready, history_redis: historyState.redis, history_cards: historyState.cards,
-    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO };
+    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO, pulsar_approver: pulsarApprover() };
   if (SEAT_IDS.includes('arch1')) {
     body.arch1_launch = arch1Launch.health();
     body.arch1_inbox = arch1InboxDepth();
@@ -5502,7 +5510,7 @@ async function handle(req, res) {
     settleLockouts(pulsarState, Date.now());
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     const detail = currentBoardWaveDetail();
-    return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave }), cards: detail.cards });
+    return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave, approver: pulsarApprover() }), cards: detail.cards });
   }
   if ((p === '/pulsar' && m === 'POST') || p === '/pulsar/claim') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -5519,7 +5527,7 @@ async function handle(req, res) {
     const now = Date.now();
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     const wave = currentBoardWave();
-    const result = claimPulsar(pulsarState, { seat: who, answer: d.answer, raceId: d.raceId, now, currentWave: wave });
+    const result = claimPulsar(pulsarState, { seat: who, answer: d.answer, raceId: d.raceId, now, currentWave: wave, approver: dynamoVotes() });
     if (!result.ok) {
       // Persist a recorded wrong answer so the per-seat brute-force cap survives restarts.
       if (result.status === 400 && result.error === 'wrong answer') {
@@ -5531,7 +5539,7 @@ async function handle(req, res) {
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
-    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
   }
   if (p === '/pulsar/approve' || p === '/pulsar/vote') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -5550,7 +5558,7 @@ async function handle(req, res) {
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
-    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
   }
   if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -5583,7 +5591,7 @@ async function handle(req, res) {
     if (p === '/pulsar/pass') {
       const seat = pulsarSeatName(d.seat);
       if (!seat) return json(req, res, 400, { error: 'seat required' });
-      result = passPulsar(pulsarState, { seat, wave, now, by });
+      result = passPulsar(pulsarState, { seat, wave, now, by, approver: dynamoVotes() });
     } else if (p === '/pulsar/confer') {
       result = conferPulsar(pulsarState, { verdict: d.verdict, now, currentWave: wave, by });
     } else {
@@ -5595,7 +5603,7 @@ async function handle(req, res) {
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
-    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
   }
 
   if (p === '/healthz' && (m === 'GET' || m === 'HEAD')) {
