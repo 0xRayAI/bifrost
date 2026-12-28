@@ -7,7 +7,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
+
+// Local mock Dynamo MCP that is unavailable (HTTP 500): programmatic governance fails closed and the transfer stays pending.
+async function failingMcp() {
+  const srv = http.createServer((req, res) => { req.on('data', () => {}); req.on('end', () => { res.writeHead(500); res.end('boom'); }); });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { url: 'http://127.0.0.1:' + srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+}
 import { fileURLToPath } from 'node:url';
 import { emptyPulsar, normalizePulsar, openRiddleRace, claimPulsar, passPulsar, approvePulsarTransfer, viewPulsar } from '../pulsar.mjs';
 
@@ -106,19 +114,21 @@ async function stopServer(child) {
 }
 
 for (const [label, hooks, mode] of [
-  ['dynamo key but no dynamo wake', {}, 'direct'],
-  ['dynamo key and wake', { dynamo: { url: 'http://127.0.0.1:9/dynamo' } }, 'dynamo'],
+  ['DYNAMO_PULSAR_MODE=direct', {}, 'direct'],
+  ['default external Dynamo MCP', { dynamo: { url: 'http://127.0.0.1:9/dynamo' } }, 'dynamo_mcp'],
 ]) {
   test('HTTP: ' + label + ' -> /healthz + GET /pulsar report approver mode ' + mode + ' (booleans only), pass ' + (mode === 'direct' ? 'flips directly' : 'waits for Dynamo'), async () => {
     const data = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-210-approver-'));
     const ingest = crypto.randomBytes(32).toString('hex');
     const dynamoKey = 'dynamo-' + crypto.randomBytes(8).toString('hex');
-    const srv = startServer(data, { INGEST_SECRET: ingest, SEAT_KEYS: JSON.stringify({ dynamo: hash(dynamoKey) }), SEAT_WEBHOOKS: JSON.stringify(hooks), WAKE_KEY_DYNAMO: 'kd-secret-value' });
+    const mcp = await failingMcp();
+    const modeEnv = mode === 'direct' ? { DYNAMO_PULSAR_MODE: 'direct' } : { DYNAMO_MCP_URL: mcp.url };
+    const srv = startServer(data, { INGEST_SECRET: ingest, SEAT_KEYS: JSON.stringify({ dynamo: hash(dynamoKey) }), SEAT_WEBHOOKS: JSON.stringify(hooks), WAKE_KEY_DYNAMO: 'kd-secret-value', ...modeEnv });
     try {
       const base = await srv.ready;
       const healthText = await (await fetch(base + '/healthz')).text();
       const health = JSON.parse(healthText);
-      assert.deepEqual(health.pulsar_approver, { seat: 'dynamo', key: true, wake: mode === 'dynamo', mode });
+      assert.deepEqual(health.pulsar_approver, { mode, endpoint: mode === 'dynamo_mcp' ? new URL(mcp.url).host : null });
       assert.equal(healthText.includes(hash(dynamoKey)), false, 'no key hash on /healthz');
       assert.equal(healthText.includes('kd-secret-value'), false, 'no wake key on /healthz');
       assert.equal(healthText.includes('127.0.0.1:9'), false, 'no webhook url on /healthz');
@@ -126,16 +136,19 @@ for (const [label, hooks, mode] of [
       assert.equal(view.approver.mode, mode);
       const passed = await fetch(base + '/pulsar/pass', { method: 'POST', headers: { 'x-live-ingest': ingest, 'content-type': 'application/json' }, body: JSON.stringify({ seat: 'forge' }) });
       const body = await passed.json();
-      assert.equal(passed.status, 200, JSON.stringify(body) + '\n' + srv.logs());
+      assert.equal(passed.status, mode === 'direct' ? 200 : 503, JSON.stringify(body) + '\n' + srv.logs());
       if (mode === 'direct') {
         assert.equal(body.holder.seat, 'forge');
         assert.equal(body.pendingTransfer, null);
       } else {
-        assert.equal(body.holder, null);
-        assert.equal(body.pendingTransfer.to, 'forge');
+        assert.equal(passed.status, 503, 'unavailable Dynamo MCP fails closed');
+        const view2 = await (await fetch(base + '/pulsar')).json();
+        assert.equal(view2.holder, null);
+        assert.equal(view2.pendingTransfer.to, 'forge');
       }
     } finally {
       await stopServer(srv.child);
+      await mcp.close();
       fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   });

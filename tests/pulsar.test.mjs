@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -225,11 +226,24 @@ test('HTTP pulsar read is open, mutations require auth, and a free pass round-tr
   const forgeKey = 'forge-' + crypto.randomBytes(8).toString('hex');
   const dynamoKey = 'dynamo-' + crypto.randomBytes(8).toString('hex');
   const hash = s => crypto.createHash('sha256').update(s).digest('hex');
+  const mcpCalls = [];
+  const mcp = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      mcpCalls.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tool: 'evaluate_governance', result: { recommendation: 'PASS', governanceIsotopeId: 'blurrn-core-test', confidence: 0.9, resonanceScore: 0.8 } }));
+    });
+  });
+  await new Promise((r) => mcp.listen(0, '127.0.0.1', r));
+  mcp.url = 'http://127.0.0.1:' + mcp.address().port;
   const srv = start(data, {
     INGEST_SECRET: ingest,
     SEAT_KEYS: JSON.stringify({ critic: hash(criticKey), blinky: hash(blinkyKey), forge: hash(forgeKey), dynamo: hash(dynamoKey) }),
-    // Dynamo votes only with a key and a wake path (Critic Strict FIX review 6530820137 #1).
     SEAT_WEBHOOKS: JSON.stringify({ dynamo: { url: 'http://127.0.0.1:9/dynamo' } }), WAKE_KEY_DYNAMO: 'kd',
+    // Programmatic Dynamo MCP governance against a local mock (never the live hammer.rippel.ai).
+    DYNAMO_MCP_URL: mcp.url,
   });
   try {
     await srv.ready;
@@ -248,13 +262,14 @@ test('HTTP pulsar read is open, mutations require auth, and a free pass round-tr
     const passed = await fetch(srv.base + '/pulsar/pass', { method: 'POST', headers: { 'x-live-ingest': ingest, 'content-type': 'application/json' }, body: JSON.stringify({ seat: 'forge' }) });
     const passedBody = await passed.json();
     assert.equal(passed.status, 200, JSON.stringify(passedBody) + '\n' + srv.logs());
-    assert.equal(passedBody.holder, null, 'pass waits for Dynamo approval');
-    assert.equal(passedBody.pendingTransfer.to, 'forge');
-    const approved = await fetch(srv.base + '/pulsar/approve', { method: 'POST', headers: { authorization: 'Bearer ' + dynamoKey, 'content-type': 'application/json' }, body: JSON.stringify({ approve: true }) });
-    const approvedBody = await approved.json();
-    assert.equal(approved.status, 200, JSON.stringify(approvedBody) + '\n' + srv.logs());
-    assert.equal(approvedBody.holder.seat, 'forge');
-    assert.ok(approvedBody.holder.wave);
+    assert.equal(passedBody.holder.seat, 'forge', 'pass is approved programmatically by the Dynamo MCP mock');
+    assert.equal(passedBody.pendingTransfer, null);
+    assert.equal(mcpCalls.length, 1);
+    assert.equal(mcpCalls[0].path, '/call_connected_tool');
+    assert.equal(mcpCalls[0].body.tool_name, 'evaluate_governance');
+    const manual = await fetch(srv.base + '/pulsar/approve', { method: 'POST', headers: { authorization: 'Bearer ' + dynamoKey, 'content-type': 'application/json' }, body: JSON.stringify({ approve: true }) });
+    assert.equal(manual.status, 410, 'manual bot-seat approval is retired');
+    assert.ok(passedBody.holder.wave);
     assert.equal(passedBody.table.forge.score, 1);
 
     const heldAgain = await fetch(srv.base + '/pulsar/confer', { method: 'POST', headers: { authorization: 'Bearer ' + blinkyKey, 'content-type': 'application/json' }, body: JSON.stringify({ verdict: 'yes' }) });
@@ -281,6 +296,7 @@ test('HTTP pulsar read is open, mutations require auth, and a free pass round-tr
     assert.match(html, /PULSAR_HOLDER/);
   } finally {
     await stop(srv.child);
+    await new Promise((r) => mcp.close(r));
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 });
