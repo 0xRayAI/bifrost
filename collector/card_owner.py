@@ -6,12 +6,9 @@ from pathlib import Path
 
 import live_packet
 
-# Kit seats plus the builder default and the operator role name.
-SEATS = frozenset({
-    "builder", "builder-cloud", "arch1", "forge", "critic", "blinky",
-    "herald", "nibbler", "sound", "magnet", "mill", "near", "operator",
-    "voice", "lookout",
-})
+# Every RACI seat, plus the builder default, arch1, and the operator role name.
+# One roster source: a seat added to live_packet.RACI_SEATS is a card owner too (bifrost#227).
+SEATS = live_packet.RACI_SEATS | frozenset({"builder", "builder-cloud", "arch1", "operator"})
 BOARD_OWNER_RE = re.compile(r"(?im)^[ \t]*Board-Owner:[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})[ \t]*$")
 
 
