@@ -5578,6 +5578,79 @@ function archiveEarpieceBeat(state) {
   return ok;
 }
 
+// Embedded Earpiece audio (#237): sound uploads our own mix; the board plays it in-page from GET /clock/audio.
+// Stored under live/ as earpiece-audio.<ext> plus earpiece-audio.json so it survives restarts. No inbox lines, no wakes.
+const EARPIECE_AUDIO_MAX_BYTES = 15 * 1024 * 1024;
+const EARPIECE_AUDIO_META_FILE = 'earpiece-audio.json';
+const EARPIECE_AUDIO_EXTS = ['mp3', 'ogg', 'wav'];
+let earpieceAudio = null; // { mime, ext, bytes, sha256, updatedAt }
+function sniffEarpieceAudio(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return { ext: 'mp3', mime: 'audio/mpeg' }; // ID3
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return { ext: 'mp3', mime: 'audio/mpeg' }; // MPEG frame sync
+  if (buf.toString('latin1', 0, 4) === 'OggS') return { ext: 'ogg', mime: 'audio/ogg' };
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WAVE') return { ext: 'wav', mime: 'audio/wav' };
+  return null;
+}
+function earpieceAudioPath(ext) { return path.join(STATE_DIR, 'earpiece-audio.' + ext); }
+function loadEarpieceAudio() {
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(STATE_DIR, EARPIECE_AUDIO_META_FILE), 'utf8'));
+    if (!meta || !EARPIECE_AUDIO_EXTS.includes(meta.ext) || !/^[0-9a-f]{64}$/.test(String(meta.sha256 || ''))) return;
+    const st = fs.statSync(earpieceAudioPath(meta.ext));
+    if (!st.isFile() || st.size !== meta.bytes) return;
+    const mime = { mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav' }[meta.ext];
+    earpieceAudio = { mime, ext: meta.ext, bytes: meta.bytes, sha256: meta.sha256, updatedAt: meta.updatedAt };
+  } catch { /* no uploaded Earpiece audio yet */ }
+}
+function earpieceAudioView() {
+  if (!earpieceAudio) return null;
+  const { mime, bytes, sha256, updatedAt } = earpieceAudio;
+  return { url: '/clock/audio', mime, bytes, sha256, updatedAt };
+}
+function saveEarpieceAudio(buf, kind) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const file = earpieceAudioPath(kind.ext);
+  fs.writeFileSync(file + '.tmp', buf);
+  fs.renameSync(file + '.tmp', file);
+  const meta = {
+    mime: kind.mime, ext: kind.ext, bytes: buf.length,
+    sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    updatedAt: new Date().toISOString(),
+  };
+  const metaFile = path.join(STATE_DIR, EARPIECE_AUDIO_META_FILE);
+  fs.writeFileSync(metaFile + '.tmp', JSON.stringify(meta));
+  fs.renameSync(metaFile + '.tmp', metaFile);
+  for (const ext of EARPIECE_AUDIO_EXTS) {
+    if (ext !== kind.ext) { try { fs.unlinkSync(earpieceAudioPath(ext)); } catch { /* none of that type */ } }
+  }
+  earpieceAudio = meta;
+}
+// Single byte range. Returns null (no or ignored range -> 200), 'unsatisfiable' (-> 416), or { start, end }.
+function parseByteRange(header, size) {
+  if (typeof header !== 'string') return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  if (m[1] === '') {
+    const suffix = Number(m[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0 || size === 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  let end = m[2] === '' ? size - 1 : Number(m[2]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= size || start > end) return 'unsatisfiable';
+  if (end >= size) end = size - 1;
+  return { start, end };
+}
+async function earpieceAudioReader(req, res) {
+  if (PUBLIC) return true;
+  let reader = null;
+  try { reader = await seatOf(req); } catch { json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); return false; }
+  if (!reader && !validSession(req)) { json(req, res, 401, { error: 'unauthorized' }); return false; }
+  return true;
+}
+loadEarpieceAudio();
+
 // Last board wave seen by syncPulsarBridge. The clock reads this cache (or the pulsar holder's wave) and never
 // runs nextWave/replenishWaves itself, so a beat POST or clock GET does no wave bookkeeping.
 function clockBoardWave() {
@@ -5640,6 +5713,49 @@ async function handle(req, res) {
   // Replay (#231): an accepted beat also appends a compact earpiece_clock row to the events archive so Replay can play it back.
   // A body that validates as an earpiece beat is recorded and does not start a timed run.
   // An empty body, or a clock seat's non-beat body, stays the legacy timed-run start.
+  // Embedded Earpiece audio (#237). POST: sound or owner only (same gate as an earpiece beat on POST /clock).
+  if (p === '/clock/audio') {
+    if (m === 'GET' || m === 'HEAD') {
+      if (!(await earpieceAudioReader(req, res))) return;
+      if (!earpieceAudio) return json(req, res, 404, { error: 'no earpiece audio' });
+      let buf;
+      try { buf = fs.readFileSync(earpieceAudioPath(earpieceAudio.ext)); }
+      catch { return json(req, res, 404, { error: 'no earpiece audio' }); }
+      const base = {
+        'Content-Type': earpieceAudio.mime,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        ETag: '"' + earpieceAudio.sha256 + '"',
+      };
+      const range = parseByteRange(req.headers.range, buf.length);
+      if (range === 'unsatisfiable') {
+        return send(req, res, 416, earpieceAudio.mime, Buffer.alloc(0), { ...base, 'Content-Range': 'bytes */' + buf.length });
+      }
+      if (range) {
+        const part = buf.subarray(range.start, range.end + 1);
+        return send(req, res, 206, earpieceAudio.mime, part, { ...base, 'Content-Range': 'bytes ' + range.start + '-' + range.end + '/' + buf.length });
+      }
+      return send(req, res, 200, earpieceAudio.mime, buf, base);
+    }
+    if (m !== 'POST') { req.resume(); return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'GET, HEAD, POST' }); }
+    if (!ingestOwner(req)) {
+      let who = '';
+      try { who = await seatOf(req) || ''; } catch { req.resume(); return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+      if (who !== 'sound') { req.resume(); return json(req, res, 403, { error: 'clock audio is sound or owner only' }); }
+    }
+    let raw;
+    try { raw = await readBody(req, EARPIECE_AUDIO_MAX_BYTES); }
+    catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'bad request' }); }
+    if (!raw.length) return json(req, res, 400, { error: 'empty audio body' });
+    const kind = sniffEarpieceAudio(raw);
+    if (!kind) return json(req, res, 415, { error: 'audio must be mp3, ogg, or wav' });
+    try { saveEarpieceAudio(raw, kind); }
+    catch (e) { return json(req, res, 500, { error: 'could not store audio' }); }
+    return json(req, res, 200, { ok: true, audio: earpieceAudioView() });
+  }
+
   if (p === '/clock') {
     if (m === 'GET' || m === 'HEAD') {
       if (!PUBLIC) {   // gated board: same read gate as the other board reads (seat key or session)
@@ -5649,7 +5765,7 @@ async function handle(req, res) {
       }
       const sinceTick = parseSinceTick(url.searchParams.get('sinceTick'));
       if (Number.isNaN(sinceTick)) return json(req, res, 400, { error: 'sinceTick must be a non-negative integer' });
-      return json(req, res, 200, earpieceClock.view({ sinceTick, wave: clockBoardWave() }));
+      return json(req, res, 200, { ...earpieceClock.view({ sinceTick, wave: clockBoardWave() }), audio: earpieceAudioView() });
     }
     if (m !== 'POST') { req.resume(); return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'GET, HEAD, POST' }); }
     let raw;
