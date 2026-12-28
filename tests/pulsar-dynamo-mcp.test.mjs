@@ -244,7 +244,8 @@ test('acceptance 1b: a Blastr Run solve is approved by the Dynamo MCP PASS in th
   });
 });
 
-for (const verdict of ['REJECT', 'NEEDS_REVISION']) {
+// bifrost#230: only REJECT is an immediate veto. NEEDS_REVISION is retry-later (see the bifrost#230 tests below).
+for (const verdict of ['REJECT']) {
   test('acceptance 2: mock ' + verdict + ' records dynamo_veto, holder unchanged, race reopened for a race win', async () => {
     await scenario(async ({ data, mcp, sink, keys, post, get }) => {
       mcp.state.mode = verdict;
@@ -267,6 +268,98 @@ for (const verdict of ['REJECT', 'NEEDS_REVISION']) {
     });
   });
 }
+
+test('bifrost#230 RED->GREEN: mock NEEDS_REVISION on a race win keeps pending_dynamo, no dynamo_veto, no algorithm rotation, no fresh Blastr Run', async () => {
+  await scenario(async ({ data, mcp, sink, keys, post, get }) => {
+    mcp.state.mode = 'NEEDS_REVISION';
+    const v = await openRace(get);
+    const before = saved(data);
+    const claim = await post('/pulsar/claim', keys.critic, { answer: solvePrompt(v.race.prompt) });
+    assert.equal(claim.status, 200, JSON.stringify(claim.body));
+    assert.equal(claim.body.holder, null, 'holder unchanged');
+    assert.ok(claim.body.pendingTransfer, 'transfer still pending');
+    assert.equal(claim.body.pendingTransfer.status, 'pending_dynamo');
+    assert.equal(claim.body.pendingTransfer.to, 'critic');
+    assert.equal(claim.body.pendingTransfer.revisions, 1);
+    const disk = saved(data);
+    assert.equal(disk.history.some((h) => h.kind === 'dynamo_veto'), false, 'no dynamo_veto on NEEDS_REVISION');
+    const rev = disk.history.find((h) => h.kind === 'dynamo_revision');
+    assert.ok(rev, 'dynamo_revision receipt');
+    assert.equal(rev.by, 'dynamo-mcp');
+    assert.equal(rev.revisions, 1);
+    assert.equal(rev.limit, 3);
+    assert.equal(rev.governance.recommendation, 'NEEDS_REVISION');
+    assert.deepEqual(disk.algo || null, before.algo || null, 'hidden algorithm not rotated');
+    assert.equal(disk.race.id, before.race.id, 'no fresh Blastr Run');
+    assert.equal(disk.race.algoIndex, before.race.algoIndex);
+    assert.equal(disk.pendingTransfer.revisions, 1, 'revision count persisted');
+    assert.equal(disk.holder, null);
+    await sleep(300);
+    assertNoDynamoWake(data, sink);
+  });
+});
+
+test('bifrost#230: NEEDS_REVISION then retry PASS crowns the seat; a pass is pending on NEEDS_REVISION too', async () => {
+  await scenario(async ({ data, mcp, keys, ingest, post }) => {
+    mcp.state.mode = 'NEEDS_REVISION';
+    const pass = await post('/pulsar/pass', '', { seat: 'forge' }, { 'x-live-ingest': ingest });
+    assert.equal(pass.status, 200, JSON.stringify(pass.body));
+    assert.equal(pass.body.holder, null);
+    assert.equal(pass.body.pendingTransfer.status, 'pending_dynamo');
+    assert.equal(pass.body.pendingTransfer.kind, 'pass');
+    const id = pass.body.pendingTransfer.id;
+    mcp.state.mode = 'PASS';
+    const retry = await post('/pulsar/approve/retry', keys.voice, {});
+    assert.equal(retry.status, 200, JSON.stringify(retry.body));
+    assert.equal(retry.body.holder.seat, 'forge');
+    assert.equal(retry.body.pendingTransfer, null);
+    const disk = saved(data);
+    assert.ok(disk.history.some((h) => h.kind === 'dynamo_revision' && h.transferId === id));
+    assert.ok(disk.history.some((h) => h.kind === 'dynamo_approve' && h.transferId === id));
+    assert.equal(disk.history.some((h) => h.kind === 'dynamo_veto'), false);
+  });
+});
+
+test('bifrost#230 bounded: the NEEDS_REVISION that reaches the limit vetoes (needs_revision limit), rotates, and reopens the Blastr Run', async () => {
+  await scenario(async ({ data, mcp, keys, post, get }) => {
+    mcp.state.mode = 'NEEDS_REVISION';
+    const v = await openRace(get);
+    const before = saved(data);
+    const claim = await post('/pulsar/claim', keys.critic, { answer: solvePrompt(v.race.prompt) });
+    assert.equal(claim.status, 200, JSON.stringify(claim.body));
+    const id = claim.body.pendingTransfer.id;
+    const r2 = await post('/pulsar/approve/retry', keys.voice, {});
+    assert.equal(r2.status, 200, JSON.stringify(r2.body));
+    assert.equal(r2.body.pendingTransfer.id, id);
+    assert.equal(r2.body.pendingTransfer.revisions, 2);
+    const r3 = await post('/pulsar/approve/retry', keys.voice, {});
+    assert.equal(r3.status, 200, JSON.stringify(r3.body));
+    assert.equal(r3.body.pendingTransfer, null, 'limit reached: transfer decided');
+    assert.equal(r3.body.holder, null);
+    assert.ok(r3.body.race && r3.body.race.open === true, 'fresh Blastr Run after the limit veto');
+    assert.notEqual(r3.body.race.id, before.race.id);
+    const disk = saved(data);
+    assert.equal(disk.history.filter((h) => h.kind === 'dynamo_revision' && h.transferId === id).length, 2);
+    const veto = disk.history.find((h) => h.kind === 'dynamo_veto' && h.transferId === id);
+    assert.ok(veto, 'dynamo_veto at the limit');
+    assert.match(veto.reason, /^needs_revision limit 3\/3/);
+    assert.equal(veto.governance.recommendation, 'NEEDS_REVISION');
+    assert.equal(mcp.state.calls.length, 3, 'one evaluate_governance call per decision attempt');
+    assert.equal((await post('/pulsar/approve/retry', keys.voice, {})).status, 409, 'nothing pending after the limit veto');
+  }, { mcpEnv: { DYNAMO_REVISION_LIMIT: '3' } });
+});
+
+test('bifrost#230: DYNAMO_REVISION_LIMIT=1 makes NEEDS_REVISION an immediate veto (operator opt-in to option a)', async () => {
+  await scenario(async ({ data, mcp, ingest, post }) => {
+    mcp.state.mode = 'NEEDS_REVISION';
+    const pass = await post('/pulsar/pass', '', { seat: 'forge' }, { 'x-live-ingest': ingest });
+    assert.equal(pass.status, 200, JSON.stringify(pass.body));
+    assert.equal(pass.body.pendingTransfer, null);
+    assert.equal(pass.body.holder, null);
+    const veto = saved(data).history.find((h) => h.kind === 'dynamo_veto');
+    assert.match(veto.reason, /^needs_revision limit 1\/1/);
+  }, { mcpEnv: { DYNAMO_REVISION_LIMIT: '1' } });
+});
 
 test('acceptance 2b: mock REJECT on a pass keeps holder null and clears the pending transfer', async () => {
   await scenario(async ({ data, mcp, ingest, post }) => {

@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
-import { approvePulsarTransfer, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { approvePulsarTransfer, revisePulsarTransfer, DYNAMO_REVISION_LIMIT, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -1221,7 +1221,15 @@ function assignedSeatOf(card) {
 }
 // Last board wave seen by syncPulsarBridge, cached for the Earpiece clock.
 let clockSeenWave = null;
-// Programmatic Dynamo MCP governance for one pending Pulsar transfer. Returns
+// bifrost#230: NEEDS_REVISION verdicts one transfer may collect before the last one vetoes it (1..20, default 3).
+function dynamoRevisionLimit() {
+  const n = Number.parseInt(String(process.env.DYNAMO_REVISION_LIMIT || ''), 10);
+  return Number.isInteger(n) && n >= 1 && n <= 20 ? n : DYNAMO_REVISION_LIMIT;
+}
+
+// Programmatic Dynamo MCP governance for one pending Pulsar transfer. evaluate_governance is listed under
+// "Governance (legacy)" in Dynamo's docs and the connector tags it @writes (each call stores a governance
+// signal), so it is not read-only: call it once per decision attempt, never in a poll loop. Returns
 // { ok: true, approve, recommendation, governance, reason } or { ok: false, error, status }.
 async function evaluateDynamoGovernance(pending, state) {
   const cfg = dynamoMcpConfig();
@@ -1298,6 +1306,22 @@ async function settleDynamoMcp(now, wave) {
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
     console.log('pulsar: dynamo mcp failed closed for ' + pending.id + ': ' + verdict.error);
     return { ok: false, status: 503, error: 'dynamo mcp governance unavailable; transfer stays pending', detail: verdict.error, transferId: pending.id };
+  }
+  if (verdict.recommendation === 'NEEDS_REVISION') {
+    // bifrost#230: retry-later, not a veto. The transfer stays pending_dynamo until a retry decides it, the
+    // revision limit vetoes it, or its wave closes (transfer_expired).
+    const rv = revisePulsarTransfer(pulsarState, {
+      transferId: pending.id, reason: verdict.reason, now: Date.now(), currentWave: currentBoardWave(),
+      by: 'dynamo-mcp', governance: verdict.governance, limit: dynamoRevisionLimit(),
+    });
+    if (!rv.ok) {
+      if (rv.expired) { pulsarState = rv.state; try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); } }
+      return { ok: false, status: rv.status, error: rv.error };
+    }
+    pulsarState = rv.state;
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return { ok: false, status: 500, error: 'could not save pulsar' }; }
+    console.log('pulsar: dynamo mcp NEEDS_REVISION for ' + pending.id + ' (' + rv.revisions + '/' + rv.limit + (rv.pending ? ', pending' : ', vetoed') + ')');
+    return { ok: true, approved: false, pending: !!rv.pending };
   }
   const result = approvePulsarTransfer(pulsarState, {
     approve: verdict.approve, transferId: pending.id, reason: verdict.reason, now: Date.now(), currentWave: currentBoardWave(),
