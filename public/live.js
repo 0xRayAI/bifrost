@@ -631,7 +631,9 @@
     var newBeat = (abs % num) + 1;
     var newBar = bar + Math.floor(abs / num);
     var accents = [];
-    var src = state.syncopation && Array.isArray(state.syncopation.accents) ? state.syncopation.accents : [];
+    // The page passes earpieceView output (top-level accents); raw /clock state nests them in syncopation.
+    var accentSource = state.accents ?? state.syncopation?.accents;
+    var src = Array.isArray(accentSource) ? accentSource : [];
     for (var i = 0; i < src.length && accents.length < 16; i++) accents.push(src[i]);
     var n = accents.length;
     var activeAccent = -1;

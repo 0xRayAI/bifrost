@@ -257,3 +257,97 @@ test('beat pulse uses CSS beat duration, stops when hidden, and does not spin on
   assert.equal(chunk.includes('innerHTML'), false);
 });
 
+test('earpieceView output drives earpieceStep and lights accent bars in the page', async () => {
+  const live = fs.readFileSync(path.join(APP, 'public', 'live.js'), 'utf8');
+  const html = fs.readFileSync(path.join(APP, 'public', 'index.html'), 'utf8');
+  const root = {};
+  new Function('globalThis', live)(root);
+  const L = root.LiveMesh;
+  const updatedAt = '2026-12-28T12:00:00.000Z';
+  const at = Date.parse(updatedAt);
+  const state = {
+    playing: true, updatedAt, bpm: 120, meter: '4/4', bar: 3, beat: 2, positionMs: 0,
+    syncopation: { accents: [0.1, 0.2, 0.9, 0.4], offbeatRatio: 0.3, phase: 0 },
+  };
+  const payload = { state };
+  const view = L.earpieceView(payload, at);
+  assert.ok(view);
+  assert.equal(view.syncopation, undefined);
+  const expected = [[0, 3, 1], [500, 3, 2], [1000, 3, 3], [1500, 4, 0], [2000, 4, 1]];
+  for (const [elapsed, bar, accent] of expected) {
+    const step = L.earpieceStep(view, at + elapsed);
+    assert.equal(step.active, true);
+    assert.ok(step.activeAccent >= 0, 'view accents must select an active accent');
+    assert.equal(step.activeAccent, accent);
+    assert.equal(step.accentCount, 4);
+    assert.equal(step.bar, bar);
+    assert.deepEqual(L.earpieceStep(state, at + elapsed), step, 'raw server state uses the same accents');
+  }
+  assert.equal(L.earpieceStep({ ...view, accents: [] }, at).activeAccent, -1);
+  assert.equal(L.earpieceStep({ ...state, accents: [1] }, at).activeAccent, 0, 'top-level accents take precedence');
+  const empty = L.earpieceView({ state: { ...state, syncopation: undefined } }, at);
+  assert.equal(L.earpieceStep(empty, at).activeAccent, -1);
+
+  // Run the actual page script so the assertion covers the DOM class users see.
+  const marker = html.indexOf("getElementById('earpiece')");
+  const scriptStart = html.lastIndexOf('<script>', marker) + '<script>'.length;
+  const script = html.slice(scriptStart, html.indexOf('</script>', marker));
+  class Element {
+    constructor(tag) {
+      this.tag = tag; this.children = []; this.className = ''; this.hidden = false;
+      this.style = { setProperty() {}, removeProperty() {} };
+    }
+    get firstChild() { return this.children[0] || null; }
+    appendChild(child) { this.children.push(child); return child; }
+    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); return child; }
+    setAttribute() {}
+  }
+  const box = new Element('div');
+  let now = at;
+  let nextTimer = 1;
+  const timers = new Map();
+  const calls = [];
+  const pageL = {
+    ...L,
+    earpieceStep(input, time) {
+      const result = L.earpieceStep(input, time);
+      calls.push({ input, result });
+      return result;
+    },
+  };
+  const document = {
+    hidden: false,
+    getElementById: id => id === 'earpiece' ? box : null,
+    createElement: tag => new Element(tag),
+    addEventListener() {},
+  };
+  const window = { LiveMesh: pageL, matchMedia: () => ({ matches: false }) };
+  const fetchClock = async () => ({
+    ok: true,
+    headers: { get: () => new Date(at).toUTCString() },
+    json: async () => payload,
+  });
+  const setTimer = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+  class FakeDate extends Date { static now() { return now; } }
+  new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', 'Date', script)(
+    window, document, fetchClock, setTimer, id => timers.delete(id), FakeDate,
+  );
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  const bars = box.children.find(el => el.className.startsWith('earpiece-bars'));
+  assert.ok(bars, 'page renders accent bars');
+  assert.equal(bars.children.length, 4);
+  for (const [index, [elapsed, , accent]] of expected.entries()) {
+    if (index > 0) {
+      now = at + elapsed;
+      const entry = [...timers].find(([, timer]) => timer.fn.name === 'paintStep');
+      assert.ok(entry, 'page schedules the next paint');
+      timers.delete(entry[0]);
+      entry[1].fn();
+    }
+    const call = calls.at(-1);
+    assert.ok(call);
+    assert.deepEqual(call.input.accents, view.accents);
+    assert.equal(call.result.activeAccent, accent);
+    assert.deepEqual(bars.children.map(el => el.className), [0, 1, 2, 3].map(i => i === accent ? 'on' : ''));
+  }
+});
