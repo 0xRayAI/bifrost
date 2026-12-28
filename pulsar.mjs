@@ -261,6 +261,7 @@ function viewPending(p) {
     kind: p.kind === 'pass' ? 'pass' : 'race',
     raceId: p.raceId ? String(p.raceId) : null,
     proposedAt: p.proposedAt || null,
+    revisions: Number.isInteger(p.revisions) && p.revisions > 0 ? p.revisions : 0,
     status: 'pending_dynamo',
   };
 }
@@ -586,7 +587,15 @@ export function conferPulsar(state, { verdict, now = Date.now(), currentWave = n
 }
 
 
-/** Compact Dynamo MCP governance proof stored on dynamo_approve / dynamo_veto receipts. Scalars only. */
+/**
+ * bifrost#230: how many NEEDS_REVISION verdicts one pending transfer may collect. The verdict that reaches this
+ * limit vetoes the transfer (dynamo_veto, reason "needs_revision limit n/n"). Before that the transfer stays
+ * pending_dynamo and POST /pulsar/approve/retry asks the Dynamo MCP again. The wave is the other bound: a pending
+ * transfer whose wave closes expires (transfer_expired) when the next wave opens.
+ */
+export const DYNAMO_REVISION_LIMIT = 3;
+
+/** Compact Dynamo MCP governance proof stored on dynamo_approve / dynamo_veto / dynamo_revision receipts. Scalars only. */
 function compactGovernance(g) {
   if (!g || typeof g !== 'object' || Array.isArray(g)) return null;
   const out = {};
@@ -650,6 +659,42 @@ export function approvePulsarTransfer(state, { approve, transferId = '', reason 
     }
   }
   return { ok: true, status: 200, state: next, approved: false, transfer: viewPending(pending), race };
+}
+
+/**
+ * bifrost#230: the Dynamo MCP answered NEEDS_REVISION. This is retry-later, not a veto: the transfer stays
+ * pending_dynamo, the holder and the hidden algorithm are unchanged, and a dynamo_revision receipt is recorded.
+ * The NEEDS_REVISION verdict that reaches the limit (default DYNAMO_REVISION_LIMIT) vetoes it as approve:false does.
+ * Only REJECT is an immediate veto.
+ */
+export function revisePulsarTransfer(state, { transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', governance = null, limit = DYNAMO_REVISION_LIMIT, seed, riddle, generator } = {}) {
+  const next = clone(state);
+  settleLockouts(next, now);
+  const stale = expireStalePending(next, currentWave, now);
+  if (stale) return { ok: false, status: 409, error: 'transfer expired: its wave closed', state: next, expired: viewPending(stale) };
+  const pending = pendingOf(next);
+  if (!pending) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval', state: next };
+  const want = String(transferId || '').trim();
+  if (want && want !== pending.id) return { ok: false, status: 409, error: 'transfer id mismatch', state: next };
+  const cap = Number.isInteger(limit) && limit > 0 ? limit : DYNAMO_REVISION_LIMIT;
+  const n = (Number.isInteger(pending.revisions) && pending.revisions > 0 ? pending.revisions : 0) + 1;
+  const why = String(reason || '').trim();
+  if (n >= cap) {
+    const veto = approvePulsarTransfer(next, {
+      approve: false, transferId: pending.id, reason: ('needs_revision limit ' + n + '/' + cap + (why ? ': ' + why : '')).slice(0, 200),
+      now, currentWave, by, governance, seed, riddle, generator,
+    });
+    return { ...veto, pending: false, revisions: n, limit: cap };
+  }
+  pending.revisions = n;
+  pending.revisedAt = iso(now);
+  const proof = compactGovernance(governance);
+  note(next, {
+    kind: 'dynamo_revision', transferId: pending.id, transferKind: pending.kind === 'pass' ? 'pass' : 'race', seat: pending.to,
+    from: pending.from || null, wave: pending.wave, raceId: pending.raceId || null, by: by || 'dynamo', reason: why.slice(0, 200) || null,
+    revisions: n, limit: cap, at: iso(now), ...(proof ? { governance: proof } : {}),
+  });
+  return { ok: true, status: 200, state: next, pending: true, revisions: n, limit: cap, transfer: viewPending(pending) };
 }
 
 export function hammerPulsar(state, { action, seat, now = Date.now(), currentWave = null, by = '' } = {}) {
@@ -788,6 +833,8 @@ export function normalizePulsar(raw) {
       proposedAt: pt.proposedAt || null,
       status: 'pending_dynamo',
     };
+    if (Number.isInteger(pt.revisions) && pt.revisions > 0) base.pendingTransfer.revisions = pt.revisions;
+    if (typeof pt.revisedAt === 'string' && pt.revisedAt) base.pendingTransfer.revisedAt = pt.revisedAt;
   }
   if (raw.algo && typeof raw.algo === 'object') {
     base.algo = {
