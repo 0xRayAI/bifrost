@@ -64,6 +64,13 @@
         "video"
       ]
     },
+    "doodle": {
+      "login": null,
+      "aliases": [
+        "Doodle",
+        "doodle"
+      ]
+    },
     "mill": {
       "login": null,
       "aliases": [
@@ -235,6 +242,12 @@
         "@video"
       ],
       "reason": "ask for video"
+    },
+    "doodle": {
+      "needles": [
+        "@doodle"
+      ],
+      "reason": "ask for doodle"
     },
     "magnet": {
       "needles": [
