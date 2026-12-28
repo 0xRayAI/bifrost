@@ -11,7 +11,8 @@ const DIRECT = new Set(['dispatch', 'packet', 'handoff', 'start_after']);
 const ROUTED = new Set(['near', 'mill']);
 const CLOUD_OWNERS = new Set(['builder', 'builder-cloud', 'cloud']);
 const RACI_SEATS = new Set(['mill', 'near', 'critic', 'forge', 'herald', 'nibbler', 'magnet', 'blinky',
-  'voice', 'lookout', 'rivet', 'dynamo', 'x-growth']);
+  'voice', 'lookout', 'rivet', 'dynamo', 'x-growth',
+  'sound']);
 
 function kindOf(line) {
   return String(line && (line.kind || line.type) || '').trim().toLowerCase();
