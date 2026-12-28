@@ -10,6 +10,7 @@ import live_packet
 SEATS = frozenset({
     "builder", "builder-cloud", "arch1", "forge", "critic", "blinky",
     "herald", "nibbler", "sound", "magnet", "mill", "near", "operator",
+    "voice", "lookout",
 })
 BOARD_OWNER_RE = re.compile(r"(?im)^[ \t]*Board-Owner:[ \t]*([A-Za-z][A-Za-z0-9_-]{0,31})[ \t]*$")
 
