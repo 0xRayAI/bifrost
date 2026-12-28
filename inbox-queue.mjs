@@ -22,7 +22,7 @@ export function lineRank(line, cardTitle = '') {
   const text = lineText(line, cardTitle);
   if (line && (line.behind === true || line.behind === '1')) return 2;
   // A pulsar confer/lead line is the seat's wave step: it ranks with real work so a busy queue does not bury it.
-  if (/^pulsar:(confer|lead):/.test(String(line && line.id || ''))) return 1;
+  if (/^pulsar:(confer|lead|stall):/.test(String(line && line.id || ''))) return 1;
   if (type === 'packet' && HEAD_KINDS.has(kind)) return 0;
   if (/^hotfix:/i.test(title) || P_MARK.test(text)) return 1;
   if (kind === 'station') return 4;
@@ -268,7 +268,7 @@ export function nudgeTargets(lines, opts = {}) {
     const type = String(line && line.type || '').toLowerCase();
     const kind = String(line && line.kind || '').toLowerCase();
     if (type === 'packet' && HEAD_KINDS.has(kind)) return true;
-    if (/^pulsar:(confer|lead):/.test(String(line && line.id || ''))) return true;
+    if (/^pulsar:(confer|lead|stall):/.test(String(line && line.id || ''))) return true;
     const card = cardOf(line);
     const cardTitle = (card && card.title) || titleOf(line) || '';
     return isPriority(line, cardTitle, card, opts.seat || '');

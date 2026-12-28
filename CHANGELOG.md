@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Delivered non-code requests leave their wave without a formatted ## Packet handoff, while the GitHub issue stays open. A held wave with no card progress for the tripwire window escalates once to Critic. A receipt that reports a hold no longer resolves a card because it mentions an earlier fix. #200
+
 ## 1.1.0 — 2026-12-17
 
 - `SEAT_KEYS` accepts two keys per seat for zero-downtime rotation and fleet cutover: `"<hex>"`, `["<primary>", "<secondary>"]`, or `{"primary": "<hex>", "secondary": "<hex>"}`. A single string works as before. Each hash must be 64 lowercase hex; a malformed hash is dropped, and an array with more than 2 items is rejected. A seat with no valid hash has no key. One helper checks all three seat-key checks (inbox, `POST /activity`, `/emit`). `SEAT_WEBHOOKS` stays single-target.
