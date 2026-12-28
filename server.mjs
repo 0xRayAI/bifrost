@@ -5457,7 +5457,8 @@ async function handle(req, res) {
   }
 
   // Earpiece beat clock (xray#607 Pass 1): in-memory only. Never enqueues inbox lines, fires wakes, or writes disk/history.
-  // POST /clock from a clock seat (CoS by default), or with an empty body, stays the existing timed-run start (unchanged auth and response).
+  // A body that validates as an earpiece beat is recorded and does not start a timed run.
+  // An empty body, or a clock seat's non-beat body, stays the legacy timed-run start.
   if (p === '/clock') {
     if (m === 'GET' || m === 'HEAD') {
       if (!PUBLIC) {   // gated board: same read gate as the other board reads (seat key or session)
@@ -5477,10 +5478,23 @@ async function handle(req, res) {
       if (!(e && e.code === 413)) return json(req, res, 400, { error: 'bad request' });
       tooLarge = true;
     }
-    // A clock seat (CoS by default) keeps the legacy timed-run start whatever body it sends, as before.
+    // A clock seat (CoS by default) still starts the legacy timed run for an empty or non-beat body.
+    // A valid earpiece beat takes the record path below, so that post does not wake a run.
     let legacySeat = '';
     if (!ingestOwner(req)) { try { legacySeat = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); } }
-    if (CLOCK_SEATS.includes(legacySeat) || (!tooLarge && raw.toString('utf8').trim() === '')) {
+    let beatValue = null;
+    if (!tooLarge) {
+      const text = raw.toString('utf8').trim();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          const checked = validateClock(parsed);
+          if (checked.ok) beatValue = checked.value;
+        } catch { /* non-JSON stays on the legacy path for a clock seat */ }
+      }
+    }
+    const emptyBody = !tooLarge && raw.toString('utf8').trim() === '';
+    if ((CLOCK_SEATS.includes(legacySeat) && !beatValue) || emptyBody) {
       if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
       let who; try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
       if (!who) return json(req, res, 401, { error: 'unauthorized' });
@@ -5502,11 +5516,15 @@ async function handle(req, res) {
       if (who !== 'sound') { req.resume(); return json(req, res, 403, { error: 'clock is sound or owner only' }); }
     }
     if (tooLarge) return json(req, res, 413, { error: 'too large' });
-    let d;
-    try { d = JSON.parse(raw.toString('utf8')); } catch { return json(req, res, 400, { error: 'invalid json' }); }
-    const v = validateClock(d);
-    if (!v.ok) return json(req, res, 400, { error: v.error });
-    const state = earpieceClock.record(v.value, clockBoardWave());
+    let value = beatValue;
+    if (!value) {
+      let d;
+      try { d = JSON.parse(raw.toString('utf8')); } catch { return json(req, res, 400, { error: 'invalid json' }); }
+      const v = validateClock(d);
+      if (!v.ok) return json(req, res, 400, { error: v.error });
+      value = v.value;
+    }
+    const state = earpieceClock.record(value, clockBoardWave());
     return json(req, res, 200, { ok: true, state });
   }
 
