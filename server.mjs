@@ -5501,6 +5501,11 @@ async function handle(req, res) {
   }
 
   if (p === '/pulsar' && (m === 'GET' || m === 'HEAD')) {
+    if (!PUBLIC) {
+      let reader = null;
+      try { reader = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!reader && !validSession(req)) return json(req, res, 401, { error: 'unauthorized' });
+    }
     settleLockouts(pulsarState, Date.now());
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     const detail = currentBoardWaveDetail();
