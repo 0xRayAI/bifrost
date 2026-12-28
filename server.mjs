@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
-import { approvePulsarTransfer, claimPulsar, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { approvePulsarTransfer, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -450,14 +450,32 @@ function wakeSlot() { const now = Date.now(), at = Math.max(now, wakeNextSlot); 
 // Blaze 2026-12-28: Dynamo votes externally on every Pulsar transfer (declared before webhook loading).
 const DYNAMO_SEAT = 'dynamo';
 const inboxSeatOk = (seat) => SEAT_IDS.includes(seat) || seat === DYNAMO_SEAT;
-// Critic Strict FIX (review 6530820137) #1: Dynamo can vote only with a seat key and a wake path. Without both, Pulsar
-// transfers apply directly (receipt transfer_direct) and /healthz + GET /pulsar say so. Booleans only, never values.
-function pulsarApprover() {
-  const key = !!SEAT_KEY_HASH[DYNAMO_SEAT];
-  const wake = !!SEAT_WEBHOOKS[DYNAMO_SEAT];   // called at request time, after SEAT_WEBHOOKS loads
-  return { seat: DYNAMO_SEAT, key, wake, mode: key && wake ? 'dynamo' : 'direct' };
+// Blaze 2026-12-28 (programmatic): every Pulsar transfer is decided by the external Dynamo MCP (evaluate_governance),
+// called by Bifrost itself. No bot seat is woken and no bot seat approves. DYNAMO_PULSAR_MODE=direct or an empty
+// DYNAMO_MCP_URL keeps the local/test direct fallback. Reports the endpoint host only, never keys or webhook URLs.
+const DYNAMO_MCP_DEFAULT_URL = 'https://hammer.rippel.ai';
+function dynamoMcpConfig() {
+  if (String(process.env.DYNAMO_PULSAR_MODE || '').trim().toLowerCase() === 'direct') return { mode: 'direct', url: null, host: null };
+  const raw = process.env.DYNAMO_MCP_URL;
+  const text = raw === undefined ? DYNAMO_MCP_DEFAULT_URL : String(raw).trim();
+  if (!text) return { mode: 'direct', url: null, host: null };
+  let u = null;
+  try { u = new URL(text); } catch { u = null; }
+  // An invalid URL stays in dynamo_mcp mode and fails closed on every call; it never falls back to direct.
+  if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) return { mode: 'dynamo_mcp', url: null, host: null };
+  const base = (u.origin + u.pathname).replace(/\/+$/, '');
+  return { mode: 'dynamo_mcp', url: base, host: u.host };
 }
-const dynamoVotes = () => pulsarApprover().mode === 'dynamo';
+function dynamoMcpTimeoutMs() {
+  const n = Number(process.env.DYNAMO_MCP_TIMEOUT_MS);
+  if (!Number.isInteger(n) || n <= 0) return 10000;
+  return Math.min(Math.max(n, 100), 60000);
+}
+function pulsarApprover() {
+  const cfg = dynamoMcpConfig();
+  return { mode: cfg.mode, endpoint: cfg.mode === 'dynamo_mcp' ? cfg.host : null };
+}
+const dynamoVotes = () => pulsarApprover().mode === 'dynamo_mcp';
 function loadSeatWebhooks() {
   const raw = process.env.SEAT_WEBHOOKS;
   if (!raw) return {};
@@ -559,8 +577,6 @@ function escalateLine(from, line, why) {
   if (!line || typeof line !== 'object') return '';
   const type = String(line.type || line.kind || '').toLowerCase();
   if (!type || type === 'nudge' || String(line.id || '').startsWith('nudge:')) return '';
-  // Dynamo is the external voter: its pulsar:approve line stays in Dynamo's inbox even without a webhook.
-  if (String(line.id || '').startsWith('pulsar:approve:')) return '';
   const src = canonSeat(from || line.seat);
   if (src && String(line.reason || '').startsWith(`escalated from ${src}:`)) return '';
   if (!src) return '';
@@ -1205,6 +1221,99 @@ function assignedSeatOf(card) {
 }
 // Last board wave seen by syncPulsarBridge, cached for the Earpiece clock.
 let clockSeenWave = null;
+// Programmatic Dynamo MCP governance for one pending Pulsar transfer. Returns
+// { ok: true, approve, recommendation, governance, reason } or { ok: false, error, status }.
+async function evaluateDynamoGovernance(pending, state) {
+  const cfg = dynamoMcpConfig();
+  if (cfg.mode !== 'dynamo_mcp') return { ok: false, error: 'dynamo mcp governance is not enabled', status: null };
+  if (!cfg.url) return { ok: false, error: 'DYNAMO_MCP_URL is not a valid http(s) URL', status: null };
+  const id = String(pending.id);
+  const kind = pending.kind === 'pass' ? 'pass' : 'race';
+  const wave = String(pending.wave || '');
+  const to = String(pending.to || '');
+  const from = pending.from ? String(pending.from) : 'none';
+  const raceId = pending.raceId ? String(pending.raceId) : 'none';
+  const row = state && state.table ? state.table[to] : null;
+  const score = row && Number.isFinite(Number(row.score)) ? Number(row.score) : 0;
+  const holder = state && state.holder && state.holder.seat ? String(state.holder.seat) : 'none';
+  const body = {
+    tool_name: 'evaluate_governance',
+    params: {
+      proposalId: id,
+      proposalText: `Pulsar transfer ${id} (${kind}) for wave ${wave}: crown seat ${to} (from: ${from}, raceId: ${raceId}, score: ${score}, locked: false).`,
+      agentReviews: [`bifrost-board: verified wave=${wave}, holder=${holder}, seat=${to}, eligible=true, locked=false, kind=${kind}, raceId=${raceId}.`],
+    },
+  };
+  let res;
+  try {
+    res = await fetch(cfg.url + '/call_connected_tool', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(dynamoMcpTimeoutMs()),
+      redirect: 'error',
+    });
+  } catch (e) {
+    const timeout = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+    return { ok: false, error: timeout ? 'dynamo mcp timeout' : 'dynamo mcp network error', status: null };
+  }
+  if (res.status !== 200) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    return { ok: false, error: 'dynamo mcp http ' + res.status, status: res.status };
+  }
+  let raw;
+  try { raw = JSON.parse(await res.text()); }
+  catch { return { ok: false, error: 'dynamo mcp malformed json', status: 200 }; }
+  const result = raw && typeof raw === 'object' && raw.result && typeof raw.result === 'object' ? raw.result : null;
+  const rec = result ? result.recommendation : undefined;
+  if (rec !== 'PASS' && rec !== 'REJECT' && rec !== 'NEEDS_REVISION') {
+    return { ok: false, error: 'dynamo mcp missing or unknown recommendation', status: 200 };
+  }
+  const governance = {
+    governanceIsotopeId: typeof result.governanceIsotopeId === 'string' ? result.governanceIsotopeId : null,
+    recommendation: rec,
+    confidence: typeof result.confidence === 'number' ? result.confidence : null,
+    resonanceScore: typeof result.resonanceScore === 'number' ? result.resonanceScore : null,
+  };
+  const reasons = Array.isArray(result.reasons) ? result.reasons.filter(r => typeof r === 'string').join('; ') : '';
+  return { ok: true, approve: rec === 'PASS', recommendation: rec, governance, reason: ('dynamo-mcp ' + rec + (reasons ? ': ' + reasons : '')).slice(0, 200) };
+}
+
+const dynamoMcpInFlight = new Set();
+
+// Decide the current pending transfer through the Dynamo MCP. Fail-closed: on any error the transfer stays
+// pending_dynamo, a dynamo_error receipt is recorded, and the caller answers 503. Never approves by itself.
+async function settleDynamoMcp(now, wave) {
+  const pending = pulsarState && pulsarState.pendingTransfer && pulsarState.pendingTransfer.status === 'pending_dynamo' ? pulsarState.pendingTransfer : null;
+  if (!pending) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval' };
+  if (dynamoMcpInFlight.has(pending.id)) return { ok: false, status: 409, error: 'dynamo mcp evaluation already in progress' };
+  dynamoMcpInFlight.add(pending.id);
+  let verdict;
+  try { verdict = await evaluateDynamoGovernance(pending, pulsarState); }
+  finally { dynamoMcpInFlight.delete(pending.id); }
+  const current = pulsarState && pulsarState.pendingTransfer;
+  if (!current || current.id !== pending.id) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval' };
+  if (!verdict.ok) {
+    pulsarState = noteDynamoError(pulsarState, { transferId: pending.id, error: verdict.error, status: verdict.status, now: Date.now() });
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
+    console.log('pulsar: dynamo mcp failed closed for ' + pending.id + ': ' + verdict.error);
+    return { ok: false, status: 503, error: 'dynamo mcp governance unavailable; transfer stays pending', detail: verdict.error, transferId: pending.id };
+  }
+  const result = approvePulsarTransfer(pulsarState, {
+    approve: verdict.approve, transferId: pending.id, reason: verdict.reason, now: Date.now(), currentWave: currentBoardWave(),
+    by: 'dynamo-mcp', governance: verdict.governance,
+  });
+  if (!result.ok) {
+    // A transfer whose wave closed while the MCP answered is expired by approvePulsarTransfer; persist that.
+    if (result.expired) { pulsarState = result.state; try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); } }
+    return { ok: false, status: result.status, error: result.error };
+  }
+  pulsarState = result.state;
+  try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return { ok: false, status: 500, error: 'could not save pulsar' }; }
+  console.log('pulsar: dynamo mcp ' + verdict.recommendation + ' for ' + pending.id);
+  return { ok: true, approved: verdict.approve };
+}
+
 function syncPulsarBridge(now = Date.now()) {
   const detail = currentBoardWaveDetail();
   const wave = detail.wave;
@@ -1266,15 +1375,9 @@ function syncPulsarBridge(now = Date.now()) {
     postPulsarLine(holder.seat, leadId, 'lead', 'pulsar lead ' + holder.wave,
       'you hold the pulsar for wave ' + holder.wave + ': lead the wave and post progress on the board');
   }
-  // Blaze 2026-12-28: a pending Pulsar transfer wakes Dynamo once (pulsar:approve:<wave>:<transferId>) for its external vote.
-  const pendingT = pulsarState && pulsarState.pendingTransfer && pulsarState.pendingTransfer.status === 'pending_dynamo' ? pulsarState.pendingTransfer : null;
-  const approveId = pendingT ? 'pulsar:approve:' + pendingT.wave + ':' + pendingT.id : '';
-  if (seatInbox[DYNAMO_SEAT]) ackPulsarLines(DYNAMO_SEAT, 'approve', approveId);
-  if (approveId && seatInbox[DYNAMO_SEAT]) {
-    postPulsarLine(DYNAMO_SEAT, approveId, 'approve', 'pulsar approve ' + pendingT.wave + ' (' + pendingT.to + ')',
-      'pulsar transfer ' + pendingT.id + ' (' + pendingT.kind + ') to ' + pendingT.to + ' for wave ' + pendingT.wave
-      + ' awaits your external vote: POST /pulsar/approve {"approve":true|false,"transferId":"' + pendingT.id + '"}');
-  }
+  // Programmatic Dynamo MCP governance: no pulsar:approve line is posted and no bot seat is woken.
+  // Ack any approve line left from the retired bot-seat vote so it does not linger in Dynamo's inbox.
+  if (seatInbox[DYNAMO_SEAT]) ackPulsarLines(DYNAMO_SEAT, 'approve');
   // #208 + Critic Strict #1: one Blastr Run announcement per eligible table seat per open wave
   // (pulsar:race:<wave>:<seat>); every seat's race lines are acked once the race is won/pending or the wave closes.
   const raceOpen = !!(view.race && view.race.open && wave);
@@ -5566,26 +5669,35 @@ async function handle(req, res) {
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    if (dynamoVotes() && result.pendingTransfer) {
+      const settled = await settleDynamoMcp(now, wave);
+      try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+      if (!settled.ok) return json(req, res, settled.status, { error: settled.error, ...(settled.detail ? { detail: settled.detail } : {}), pendingTransfer: pulsarState.pendingTransfer || null, retry: 'POST /pulsar/approve/retry' });
+    }
     return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
+  }
+  if (p === '/pulsar/approve/retry') {
+    if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+    let who = '';
+    try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    req.resume();
+    const now = Date.now();
+    const wave = currentBoardWave();
+    if (!dynamoVotes()) return json(req, res, 409, { error: 'dynamo mcp governance is not enabled' });
+    const settled = await settleDynamoMcp(now, wave);
+    try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    if (!settled.ok) return json(req, res, settled.status, { error: settled.error, ...(settled.detail ? { detail: settled.detail } : {}), pendingTransfer: pulsarState.pendingTransfer || null, retry: 'POST /pulsar/approve/retry' });
+    return json(req, res, 200, viewPulsar(pulsarState, { now: Date.now(), currentWave: wave, approver: pulsarApprover() }));
   }
   if (p === '/pulsar/approve' || p === '/pulsar/vote') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
     let who = '';
     try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
     if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
-    if (who !== DYNAMO_SEAT) { req.resume(); return json(req, res, 403, { error: 'pulsar transfer approval is the dynamo external vote only' }); }
-    let d;
-    try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); }
-    catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
-    if (!d || typeof d !== 'object') return json(req, res, 400, { error: 'invalid json' });
-    const now = Date.now();
-    const wave = currentBoardWave();
-    const result = approvePulsarTransfer(pulsarState, { approve: d.approve, transferId: d.transferId, reason: d.reason, now, currentWave: wave, by: who });
-    if (!result.ok) return json(req, res, result.status, { error: result.error });
-    pulsarState = result.state;
-    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
-    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
-    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
+    // Blaze 2026-12-28: manual bot-seat approval is retired. Approvals are programmatic via the external Dynamo MCP.
+    req.resume();
+    return json(req, res, 410, { error: 'manual pulsar approval retired; approvals are programmatic via dynamo-mcp' });
   }
   if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -5630,6 +5742,11 @@ async function handle(req, res) {
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    if (p === '/pulsar/pass' && dynamoVotes() && result.pendingTransfer) {
+      const settled = await settleDynamoMcp(now, wave);
+      try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+      if (!settled.ok) return json(req, res, settled.status, { error: settled.error, ...(settled.detail ? { detail: settled.detail } : {}), pendingTransfer: pulsarState.pendingTransfer || null, retry: 'POST /pulsar/approve/retry' });
+    }
     return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
   }
 

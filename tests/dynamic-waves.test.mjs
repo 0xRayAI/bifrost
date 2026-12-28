@@ -3,6 +3,26 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+
+// Local mock of the external Dynamo MCP (POST /call_connected_tool, evaluate_governance). Never calls hammer.rippel.ai.
+async function mockDynamoMcp(recommendation = 'PASS') {
+  const calls = [];
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = null;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+      calls.push({ path: req.url, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tool: 'evaluate_governance', result: { recommendation, governanceIsotopeId: 'blurrn-core-test', confidence: 0.9, resonanceScore: 0.8 } }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  srv.unref(); // module-level mock: do not keep the test process alive
+  return { calls, url: 'http://127.0.0.1:' + srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+}
+
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -228,12 +248,15 @@ function freshKeys() {
   ctx.ingest = crypto.randomBytes(32).toString('hex');
 }
 
+let dynMcp = null;
 async function boot(data, sink, extra = {}) {
+  if (!dynMcp) dynMcp = await mockDynamoMcp('PASS');
   const srv = start(data, {
     INGEST_SECRET: ctx.ingest, BIFROST_WAVE_SEED: path.join(data, 'seed.json'),
     SEAT_KEYS: JSON.stringify(Object.fromEntries(Object.entries(ctx.keys).map(([k, v]) => [k, hash(v)]))),
     SEAT_WEBHOOKS: JSON.stringify({ critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } }),
     WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf',
+    DYNAMO_MCP_URL: dynMcp.url,
     ...extra,
   });
   await srv.ready;
@@ -314,14 +337,9 @@ test('3 consecutive waves run on the board: seeded W1, replenished W2 and W3, th
       });
       const claimed = await r.json();
       if (r.status !== 200) return { status: r.status, body: claimed };
-      // Blaze 2026-12-28: the solve is pending until Dynamo's external vote approves the transfer.
-      if (claimed.holder !== null || !claimed.pendingTransfer) return { status: 500, body: claimed };
-      const v = await fetch(s.base + '/pulsar/approve', {
-        method: 'POST',
-        headers: { authorization: 'Bearer ' + ctx.keys.dynamo, 'content-type': 'application/json' },
-        body: JSON.stringify({ approve: true, transferId: claimed.pendingTransfer.id }),
-      });
-      return { status: v.status, body: await v.json() };
+      // Programmatic: the solve is decided by the external Dynamo MCP (mock PASS) inside the claim request.
+      if (!claimed.holder || claimed.pendingTransfer) return { status: 500, body: claimed };
+      return { status: r.status, body: claimed };
     };
     let out = await confer(srv);
     assert.equal(out.status, 200, JSON.stringify(out.body) + srv.logs());

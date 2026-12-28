@@ -6,6 +6,23 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+
+// Local mock of the external Dynamo MCP (POST /call_connected_tool, evaluate_governance). Never calls hammer.rippel.ai.
+// mcpMode.fail makes the mock answer HTTP 500 so a solve stays pending_dynamo (fail closed).
+const mcpMode = { fail: false };
+async function mockDynamoMcp() {
+  const srv = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      if (mcpMode.fail) { res.writeHead(500); res.end('boom'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tool: 'evaluate_governance', result: { recommendation: 'PASS', governanceIsotopeId: 'blurrn-core-test', confidence: 0.9, resonanceScore: 0.8 } }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { url: 'http://127.0.0.1:' + srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+}
+
 import { fileURLToPath } from 'node:url';
 import * as pulsarMod from '../pulsar.mjs';
 
@@ -235,6 +252,7 @@ function startServer(dataDir, { sinkUrl, keys, ingest, seedFile, extraEnv = {} }
     cwd: ROOT,
     env: {
       ...process.env,
+      DYNAMO_MCP_URL: extraEnv.DYNAMO_MCP_URL,
       PORT: String(port),
       HOST: '127.0.0.1',
       MESH_DATA_DIR: dataDir,
@@ -341,7 +359,9 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     race: null,
   }));
 
-  const srv = startServer(data, { sinkUrl: sink.url, keys, ingest, seedFile });
+  mcpMode.fail = false;
+  const mcp = await mockDynamoMcp();
+  const srv = startServer(data, { sinkUrl: sink.url, keys, ingest, seedFile, extraEnv: { DYNAMO_MCP_URL: mcp.url } });
   try {
     await srv.ready;
     // Repeated GET /pulsar ticks open ONE race and never auto-assign forge (RACI R).
@@ -388,15 +408,18 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     });
     assert.equal(locked.status, 409);
 
-    // Eligible seat solves and claims -> 200 and wins!
+    // Eligible seat solves and claims -> 200 and wins! (mock MCP unavailable so the win stays pending)
+    mcpMode.fail = true;
     const win = await fetch(srv.base + '/pulsar', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + keys.critic, 'content-type': 'application/json' },
       body: JSON.stringify({ action: 'claim', answer }),
     });
     const winBody = await win.json();
-    assert.equal(win.status, 200, JSON.stringify(winBody));
-    assert.equal(winBody.holder, null, 'solve waits for Dynamo approval');
+    assert.equal(win.status, 503, JSON.stringify(winBody));
+    const winView = await (await fetch(srv.base + '/pulsar')).json();
+    winBody.race = winView.race;
+    assert.equal(winView.holder, null, 'solve waits for Dynamo approval');
     assert.equal(winBody.pendingTransfer.to, 'critic');
     assert.equal(winBody.pendingTransfer.kind, 'race');
     assert.equal(winBody.race.winner, 'critic');
@@ -414,11 +437,12 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
     await sleep(300);
     assert.equal(storedLines(data, 'critic').some((l) => l.id === 'pulsar:lead:W14:critic'), false);
     const tid = winBody.pendingTransfer.id;
-    assert.equal(storedLines(data, 'dynamo').filter((l) => l.id === 'pulsar:approve:W14:' + tid).length, 1, JSON.stringify(storedLines(data, 'dynamo')));
-    const vote = await fetch(srv.base + '/pulsar/approve', {
+    assert.equal(storedLines(data, 'dynamo').filter((l) => String(l.id).startsWith('pulsar:approve:')).length, 0, JSON.stringify(storedLines(data, 'dynamo')));
+    mcpMode.fail = false;
+    const vote = await fetch(srv.base + '/pulsar/approve/retry', {
       method: 'POST',
-      headers: { authorization: 'Bearer ' + keys.dynamo, 'content-type': 'application/json' },
-      body: JSON.stringify({ approve: true, transferId: tid }),
+      headers: { authorization: 'Bearer ' + keys.forge, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
     });
     const voteBody = await vote.json();
     assert.equal(vote.status, 200, JSON.stringify(voteBody));
@@ -431,6 +455,7 @@ test('HTTP E2E: wave open opens a single riddle race (no RACI auto-assign), reje
   } finally {
     await stopServer(srv.child);
     await sink.close();
+    await mcp.close();
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
@@ -469,7 +494,9 @@ test('HTTP E2E: POST /pulsar/confer opens a fresh riddle race for the next wave 
     race: null,
   }));
 
-  const srv = startServer(data, { sinkUrl: sink.url, keys, ingest, seedFile });
+  mcpMode.fail = false;
+  const mcp = await mockDynamoMcp();
+  const srv = startServer(data, { sinkUrl: sink.url, keys, ingest, seedFile, extraEnv: { DYNAMO_MCP_URL: mcp.url } });
   try {
     await srv.ready;
     const conf = await fetch(srv.base + '/pulsar/confer', {
@@ -495,20 +522,15 @@ test('HTTP E2E: POST /pulsar/confer opens a fresh riddle race for the next wave 
     });
     const claimBody = await claim.json();
     assert.equal(claim.status, 200, JSON.stringify(claimBody));
-    assert.equal(claimBody.holder, null, 'solve waits for Dynamo approval');
-    assert.equal(claimBody.pendingTransfer.to, 'forge');
-    const vote2 = await fetch(srv.base + '/pulsar/approve', {
-      method: 'POST',
-      headers: { authorization: 'Bearer ' + keys.dynamo, 'content-type': 'application/json' },
-      body: JSON.stringify({ approve: true }),
-    });
-    const vote2Body = await vote2.json();
-    assert.equal(vote2.status, 200, JSON.stringify(vote2Body));
+    assert.equal(claimBody.holder && claimBody.holder.seat, 'forge', 'solve approved programmatically by dynamo-mcp');
+    assert.equal(claimBody.pendingTransfer, null);
+    const vote2Body = claimBody;
     assert.equal(vote2Body.holder.seat, 'forge');
     assert.equal(vote2Body.holder.wave, 'W15');
   } finally {
     await stopServer(srv.child);
     await sink.close();
+    await mcp.close();
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

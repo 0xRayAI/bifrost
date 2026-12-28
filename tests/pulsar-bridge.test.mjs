@@ -2,6 +2,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+
+// Local mock of the external Dynamo MCP (POST /call_connected_tool, evaluate_governance). Never calls hammer.rippel.ai.
+async function mockDynamoMcp(recommendation = 'PASS') {
+  const calls = [];
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = null;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+      calls.push({ path: req.url, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tool: 'evaluate_governance', result: { recommendation, governanceIsotopeId: 'blurrn-core-test', confidence: 0.9, resonanceScore: 0.8 } }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { calls, url: 'http://127.0.0.1:' + srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+}
+
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -116,6 +135,7 @@ async function scenario({ closed, holder, webhooks = true, extra = {} }, fn) {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pulsar-bridge-'));
   const seedFile = fixture(data, { closed, holder });
   const sink = await sinkServer();
+  const mcp = await mockDynamoMcp('PASS');
   const keys = { critic: 'critic-' + crypto.randomBytes(6).toString('hex'), voice: 'voice-' + crypto.randomBytes(6).toString('hex'), forge: 'forge-' + crypto.randomBytes(6).toString('hex'), dynamo: 'dynamo-' + crypto.randomBytes(6).toString('hex') };
   const ingest = crypto.randomBytes(32).toString('hex');
   const hooks = webhooks ? { critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } } : { forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } };
@@ -124,14 +144,16 @@ async function scenario({ closed, holder, webhooks = true, extra = {} }, fn) {
     SEAT_KEYS: JSON.stringify(Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, hash(v)]))),
     SEAT_WEBHOOKS: JSON.stringify(hooks),
     WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf', WAKE_KEY_DYNAMO: 'kd',
+    DYNAMO_MCP_URL: mcp.url,
     ...extra,
   });
   try {
     await srv.ready;
-    await fn({ srv, data, sink, keys, ingest });
+    await fn({ srv, data, sink, keys, ingest, mcp });
   } finally {
     await stop(srv.child);
     await sink.close();
+    await mcp.close();
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 }
@@ -217,14 +239,10 @@ test('POST /pulsar/pass gives the new holder one pulsar:lead line and wakes once
     const res = await fetch(srv.base + '/pulsar/pass', { method: 'POST', headers: { 'x-live-ingest': ingest, 'content-type': 'application/json' }, body: JSON.stringify({ seat: 'forge' }) });
     const body = await res.json();
     assert.equal(res.status, 200, JSON.stringify(body) + srv.logs());
-    // Blaze 2026-12-28: a pass is a pending transfer until Dynamo's external vote.
-    assert.equal(body.holder, null, 'pass waits for Dynamo approval');
-    assert.equal(body.pendingTransfer.to, 'forge');
-    assert.equal(body.pendingTransfer.kind, 'pass');
-    const vote = await fetch(srv.base + '/pulsar/approve', { method: 'POST', headers: { authorization: 'Bearer ' + dynamoKey, 'content-type': 'application/json' }, body: JSON.stringify({ approve: true }) });
-    const voted = await vote.json();
-    assert.equal(vote.status, 200, JSON.stringify(voted) + srv.logs());
-    assert.equal(voted.holder.seat, 'forge');
+    // Programmatic: the pass is decided by the external Dynamo MCP (mock PASS) inside the same request.
+    assert.equal(body.holder && body.holder.seat, 'forge', 'pass approved by dynamo-mcp');
+    assert.equal(body.pendingTransfer, null);
+    const voted = body;
     const wave = voted.holder.wave;
     await pulsar(srv);
     await pulsar(srv);
