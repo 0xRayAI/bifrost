@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
-import { conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, passPulsar, recoverPulsar, routeFallbackHold, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { approvePulsarTransfer, claimPulsar, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -447,6 +447,17 @@ const WAKE_ATTEMPTS = 3;
 const WAKE_STAGGER_MS = envNonNeg('WAKE_STAGGER_MS', 1500);
 let wakeNextSlot = 0;
 function wakeSlot() { const now = Date.now(), at = Math.max(now, wakeNextSlot); wakeNextSlot = at + WAKE_STAGGER_MS; return at - now; }
+// Blaze 2026-12-28: Dynamo votes externally on every Pulsar transfer (declared before webhook loading).
+const DYNAMO_SEAT = 'dynamo';
+const inboxSeatOk = (seat) => SEAT_IDS.includes(seat) || seat === DYNAMO_SEAT;
+// Critic Strict FIX (review 6530820137) #1: Dynamo can vote only with a seat key and a wake path. Without both, Pulsar
+// transfers apply directly (receipt transfer_direct) and /healthz + GET /pulsar say so. Booleans only, never values.
+function pulsarApprover() {
+  const key = !!SEAT_KEY_HASH[DYNAMO_SEAT];
+  const wake = !!SEAT_WEBHOOKS[DYNAMO_SEAT];   // called at request time, after SEAT_WEBHOOKS loads
+  return { seat: DYNAMO_SEAT, key, wake, mode: key && wake ? 'dynamo' : 'direct' };
+}
+const dynamoVotes = () => pulsarApprover().mode === 'dynamo';
 function loadSeatWebhooks() {
   const raw = process.env.SEAT_WEBHOOKS;
   if (!raw) return {};
@@ -455,7 +466,7 @@ function loadSeatWebhooks() {
   const out = {};
   for (const [seat, cfg] of Object.entries(parsed)) {
     const id = canonSeat(seat);
-    if (!SEAT_IDS.includes(id) || !cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue;
+    if (!inboxSeatOk(id) || !cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue;
     const seatKeyEnv = 'WAKE_KEY_' + id.toUpperCase().replace(/-/g, '_');
     const url = typeof cfg.url === 'string' ? cfg.url : '', keyEnv = typeof cfg.key_env === 'string' ? cfg.key_env : seatKeyEnv;
     const header = typeof cfg.header === 'string' && cfg.header.trim() ? cfg.header.trim() : 'Authorization';
@@ -548,6 +559,8 @@ function escalateLine(from, line, why) {
   if (!line || typeof line !== 'object') return '';
   const type = String(line.type || line.kind || '').toLowerCase();
   if (!type || type === 'nudge' || String(line.id || '').startsWith('nudge:')) return '';
+  // Dynamo is the external voter: its pulsar:approve line stays in Dynamo's inbox even without a webhook.
+  if (String(line.id || '').startsWith('pulsar:approve:')) return '';
   const src = canonSeat(from || line.seat);
   if (src && String(line.reason || '').startsWith(`escalated from ${src}:`)) return '';
   if (!src) return '';
@@ -980,6 +993,8 @@ async function seatOf(req) {   // -> seat id | null; throws when GitHub can't ve
   // A feed key is not a seat. Matching it returns null before any seat id is considered.
   if (FEED_READ_KEY && safeEq(h, FEED_READ_KEY)) return null;
   for (const s of SEAT_IDS) { const v = SEAT_KEY_HASH[s]; if (s !== 'builder' && seatKeyMatch(h, v)) return s; }
+  // Blaze 2026-12-28: Dynamo votes externally on every Pulsar transfer. Its key identifies it even off the roster.
+  if (!SEAT_IDS.includes(DYNAMO_SEAT) && SEAT_KEY_HASH[DYNAMO_SEAT] && seatKeyMatch(h, SEAT_KEY_HASH[DYNAMO_SEAT])) return DYNAMO_SEAT;
   return null;
 }
 function feedKeyOk(req) {   // boolean. Never seatOf, never touchSeat.
@@ -1179,29 +1194,7 @@ function postPulsarLine(seat, id, kind, title, reason) {
   noteWake(seat, line);
   return true;
 }
-// Responsible seat of the current wave: packet RACI R, then packet next owner, of the wave's cards still on the board.
-function waveResponsibleSeat(keys) {
-  for (const key of Array.isArray(keys) ? keys : []) {
-    const want = String(key || '').toLowerCase();
-    const card = bfCards.find(c => c && (String(c.key || '').toLowerCase() === want || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
-    if (!card || card.state === 'closed') continue;
-    const seat = assignedSeatOf(card);
-    if (seat) return seat;
-  }
-  return '';
-}
-// #198: every responsible seat of the wave's open cards (a confer pick owning none of them is routed).
-function waveOwnerSeats(keys) {
-  const out = [];
-  for (const key of Array.isArray(keys) ? keys : []) {
-    const want = String(key || '').toLowerCase();
-    const card = bfCards.find(c => c && (String(c.key || '').toLowerCase() === want || (c.repo && (String(c.repo).toLowerCase() + '#' + Number(c.number)) === want)));
-    if (!card || card.state === 'closed') continue;
-    const seat = assignedSeatOf(card);
-    if (seat && !out.includes(seat)) out.push(seat);
-  }
-  return out;
-}
+// #208: Pulsar transfers always go through a riddle race (no RACI R auto-assign or fallback reroute).
 // Packet RACI R, else packet next owner, when it names a fleet seat. The card owner (often arch1) is not an assignment.
 function assignedSeatOf(card) {
   const packet = card && card.packet && typeof card.packet === 'object' ? card.packet : {};
@@ -1228,31 +1221,20 @@ function syncPulsarBridge(now = Date.now()) {
       console.log('pulsar: onboarded ' + on.added.join(','));
     }
   } catch (e) { console.log('pulsar: onboard failed ' + ((e && e.message) || 'error')); }
+  // #208: when a wave is open and nobody holds the pulsar, open a riddle race instead of auto-assigning.
   if (wave && !pulsarState.holder) {
     try {
-      const rec = recoverPulsar(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards) });
-      if (rec.changed) {
-        pulsarState = rec.state;
+      const opened = openRiddleRace(pulsarState, { now, currentWave: wave });
+      if (opened.changed) {
+        pulsarState = opened.state;
         try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
-        console.log('pulsar: recovered empty holder -> ' + rec.picked + ' for ' + wave);
+        console.log('pulsar: opened Blastr Run ' + opened.race.id + ' for ' + wave);
       }
-    } catch (e) { console.log('pulsar: recover failed ' + ((e && e.message) || 'error')); }
-  }
-  // #189: a fallback holder (recovery picked a seat that owns none of the wave's cards) moves to the wave's
-  // responsible seat once the wave has one, e.g. after a deferred-backlog wave takes its actionable cards.
-  if (wave && pulsarState.holder) {
-    try {
-      const routed = routeFallbackHold(pulsarState, { now, currentWave: wave, prefer: waveResponsibleSeat(detail.cards), owners: waveOwnerSeats(detail.cards) });
-      if (routed.changed) {
-        pulsarState = routed.state;
-        try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
-        console.log('pulsar: fallback holder -> ' + routed.picked + ' for ' + wave);
-      }
-    } catch (e) { console.log('pulsar: route failed ' + ((e && e.message) || 'error')); }
+    } catch (e) { console.log('pulsar: race open failed ' + ((e && e.message) || 'error')); }
   }
   // Missed-assignment recovery rides the same bridge tick (GET /pulsar, reconciliation, evalNudges).
   try { recoverMissedAssignments(now); } catch (e) { console.log('nudge: missed assignment failed ' + ((e && e.message) || 'error')); }
-  const view = viewPulsar(pulsarState, { now, currentWave: wave });
+  const view = viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() });
   const review = pulsarReviewSeat();
   const holder = view.holder;
   if (view.awaitingConfer && holder) {
@@ -1283,6 +1265,29 @@ function syncPulsarBridge(now = Date.now()) {
   if (leadId && SEAT_IDS.includes(holder.seat)) {
     postPulsarLine(holder.seat, leadId, 'lead', 'pulsar lead ' + holder.wave,
       'you hold the pulsar for wave ' + holder.wave + ': lead the wave and post progress on the board');
+  }
+  // Blaze 2026-12-28: a pending Pulsar transfer wakes Dynamo once (pulsar:approve:<wave>:<transferId>) for its external vote.
+  const pendingT = pulsarState && pulsarState.pendingTransfer && pulsarState.pendingTransfer.status === 'pending_dynamo' ? pulsarState.pendingTransfer : null;
+  const approveId = pendingT ? 'pulsar:approve:' + pendingT.wave + ':' + pendingT.id : '';
+  if (seatInbox[DYNAMO_SEAT]) ackPulsarLines(DYNAMO_SEAT, 'approve', approveId);
+  if (approveId && seatInbox[DYNAMO_SEAT]) {
+    postPulsarLine(DYNAMO_SEAT, approveId, 'approve', 'pulsar approve ' + pendingT.wave + ' (' + pendingT.to + ')',
+      'pulsar transfer ' + pendingT.id + ' (' + pendingT.kind + ') to ' + pendingT.to + ' for wave ' + pendingT.wave
+      + ' awaits your external vote: POST /pulsar/approve {"approve":true|false,"transferId":"' + pendingT.id + '"}');
+  }
+  // #208 + Critic Strict #1: one Blastr Run announcement per eligible table seat per open wave
+  // (pulsar:race:<wave>:<seat>); every seat's race lines are acked once the race is won/pending or the wave closes.
+  const raceOpen = !!(view.race && view.race.open && wave);
+  const raceWave = raceOpen ? String(view.race.wave) : '';
+  for (const seat of SEAT_IDS) {
+    const row = raceOpen && pulsarState.table ? pulsarState.table[seat] : null;
+    const eligible = !!row && !isPulsarLocked(row, now) && !!seatInbox[seat];
+    const id = eligible ? 'pulsar:race:' + raceWave + ':' + seat : '';
+    ackPulsarLines(seat, 'race', id);
+    if (id) {
+      postPulsarLine(seat, id, 'race', 'pulsar Blastr Run ' + raceWave,
+        'wave ' + raceWave + ' pulsar is open for a Blastr Run: solve the clue (' + view.race.prompt + ') and POST /pulsar {"action":"claim","answer":"..."}');
+    }
   }
 }
 
@@ -1357,6 +1362,7 @@ const NUDGE_L1_MS = (Number(process.env.NUDGE_L1_S) || 3600) * 1000, NUDGE_L2_MS
 const NUDGE_L3_MS = (Number(process.env.NUDGE_L3_S) > 0 ? Number(process.env.NUDGE_L3_S) : 7200) * 1000;
 const seatInbox = {};   // seat -> [lines]
 for (const s of SEAT_IDS) { try { seatInbox[s] = fs.readFileSync(path.join(STATE_DIR, 'inbox', s + '.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { seatInbox[s] = []; } }
+if (!seatInbox[DYNAMO_SEAT]) { try { seatInbox[DYNAMO_SEAT] = fs.readFileSync(path.join(STATE_DIR, 'inbox', DYNAMO_SEAT + '.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { seatInbox[DYNAMO_SEAT] = []; } }
 if (!seatInbox.builder.length && inboxLines.length) seatInbox.builder = inboxLines.slice();   // carry the builder mirror over
 if (!seatInbox['builder-cloud'].length && seatInbox.builder.length) seatInbox['builder-cloud'] = seatInbox.builder.map(l => ({ ...l, seat: 'builder-cloud' }));
 function bfWrite(rel, text) { try { const f = path.join(STATE_DIR, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', text); fs.renameSync(f + '.tmp', f); } catch (e) { console.log('live: save failed ' + e.code); } }
@@ -1725,7 +1731,7 @@ function nudgeLines(now) {
     const closedCard = lineCard(l);
     if (closedCard && closedCard.state === 'closed') continue;
     if (lineHandled(seat, l)) continue;
-    if (isPulsarLine(l, 'stall')) continue;   // #200: a stalled wave escalates once
+    if (isPulsarLine(l, 'stall') || isPulsarLine(l, 'race') || isPulsarLine(l, 'approve')) continue;   // #200/#208: stall, race, and approve announce once
     if (closedCard && closedCard.kind === 'issue') {
       if (staleIssueWake(seat, l)) continue;
       const reply = issueReply(closedCard);
@@ -1924,7 +1930,7 @@ function placeHandoff(line) {
   return { seat, queued: !!route.queued };
 }
 function findInboxLine(id) {
-  for (const name of SEAT_IDS) {
+  for (const name of inboxSeatOk(DYNAMO_SEAT) && !SEAT_IDS.includes(DYNAMO_SEAT) ? [...SEAT_IDS, DYNAMO_SEAT] : SEAT_IDS) {
     const arr = seatInbox[name];
     if (!arr) continue;
     const hit = arr.find(row => row && row.id === id);
@@ -3024,7 +3030,11 @@ function routeDownCards(now) {
     if (!card || card.pinned || card.waiting || card.state !== 'live') continue;
     if (issueReply(card, now)) continue;
     const from = owningSeat(card) || seatIdOf(card.owner);
-    if (!from || !seatDown(from, now)) continue;
+    if (!from) continue;
+    // Quiet presence (no board activity for WINDOW_MIN) is not a down seat, same as #189 for stall nudges.
+    // A quiet critic with a healthy webhook kept its review cards rerouted to forge (the PR author).
+    // Only a seat that marked itself offline, or whose webhook is unreachable, reroutes.
+    if (!forcedOffline(from, now) && !seatUnreachable(from)) continue;
     const next = liveSeat(from, now);
     if (!next || next === from) continue;
     if (offerRouteLine(card, from, next, now)) changed = true;
@@ -4541,7 +4551,7 @@ function healthBody() {   // public: counts, times, ages (s), version, sha, and 
     cards_behind: behind, stale_status: staleStatus,
     last_tick: passAt ? new Date(passAt).toISOString() : null, stalled,
     history_ready: historyState.ready, history_redis: historyState.redis, history_cards: historyState.cards,
-    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO };
+    origin: ORIGIN || null, wakes: wakeHealth(), wakes_at: wakeHealthAt(), wake_stats: publicStats(wakeState, now, wakeConfig(process.env).statMs), fleet_mode: { mode: fleetMode.mode, route: fleetMode.route, by: fleetMode.by, at: fleetMode.at }, seats: FLEET.publicSeats, nudged_lines: nudges.filter(n => n.kind === 'line' && !n.closed_at).length, routing: ROUTING.ok ? 'ok' : 'fail', governor_changes: governorChanges, wave_seed: WAVE_SEED_INFO, pulsar_approver: pulsarApprover() };
   if (SEAT_IDS.includes('arch1')) {
     body.arch1_launch = arch1Launch.health();
     body.arch1_inbox = arch1InboxDepth();
@@ -5447,7 +5457,8 @@ async function handle(req, res) {
   }
 
   // Earpiece beat clock (xray#607 Pass 1): in-memory only. Never enqueues inbox lines, fires wakes, or writes disk/history.
-  // POST /clock from a clock seat (CoS by default), or with an empty body, stays the existing timed-run start (unchanged auth and response).
+  // A body that validates as an earpiece beat is recorded and does not start a timed run.
+  // An empty body, or a clock seat's non-beat body, stays the legacy timed-run start.
   if (p === '/clock') {
     if (m === 'GET' || m === 'HEAD') {
       if (!PUBLIC) {   // gated board: same read gate as the other board reads (seat key or session)
@@ -5467,10 +5478,23 @@ async function handle(req, res) {
       if (!(e && e.code === 413)) return json(req, res, 400, { error: 'bad request' });
       tooLarge = true;
     }
-    // A clock seat (CoS by default) keeps the legacy timed-run start whatever body it sends, as before.
+    // A clock seat (CoS by default) still starts the legacy timed run for an empty or non-beat body.
+    // A valid earpiece beat takes the record path below, so that post does not wake a run.
     let legacySeat = '';
     if (!ingestOwner(req)) { try { legacySeat = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); } }
-    if (CLOCK_SEATS.includes(legacySeat) || (!tooLarge && raw.toString('utf8').trim() === '')) {
+    let beatValue = null;
+    if (!tooLarge) {
+      const text = raw.toString('utf8').trim();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          const checked = validateClock(parsed);
+          if (checked.ok) beatValue = checked.value;
+        } catch { /* non-JSON stays on the legacy path for a clock seat */ }
+      }
+    }
+    const emptyBody = !tooLarge && raw.toString('utf8').trim() === '';
+    if ((CLOCK_SEATS.includes(legacySeat) && !beatValue) || emptyBody) {
       if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
       let who; try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
       if (!who) return json(req, res, 401, { error: 'unauthorized' });
@@ -5492,19 +5516,76 @@ async function handle(req, res) {
       if (who !== 'sound') { req.resume(); return json(req, res, 403, { error: 'clock is sound or owner only' }); }
     }
     if (tooLarge) return json(req, res, 413, { error: 'too large' });
-    let d;
-    try { d = JSON.parse(raw.toString('utf8')); } catch { return json(req, res, 400, { error: 'invalid json' }); }
-    const v = validateClock(d);
-    if (!v.ok) return json(req, res, 400, { error: v.error });
-    const state = earpieceClock.record(v.value, clockBoardWave());
+    let value = beatValue;
+    if (!value) {
+      let d;
+      try { d = JSON.parse(raw.toString('utf8')); } catch { return json(req, res, 400, { error: 'invalid json' }); }
+      const v = validateClock(d);
+      if (!v.ok) return json(req, res, 400, { error: v.error });
+      value = v.value;
+    }
+    const state = earpieceClock.record(value, clockBoardWave());
     return json(req, res, 200, { ok: true, state });
   }
 
   if (p === '/pulsar' && (m === 'GET' || m === 'HEAD')) {
+    if (!PUBLIC) {
+      let reader = null;
+      try { reader = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!reader && !validSession(req)) return json(req, res, 401, { error: 'unauthorized' });
+    }
     settleLockouts(pulsarState, Date.now());
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     const detail = currentBoardWaveDetail();
-    return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave }), cards: detail.cards });
+    return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave, approver: pulsarApprover() }), cards: detail.cards });
+  }
+  if ((p === '/pulsar' && m === 'POST') || p === '/pulsar/claim') {
+    if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+    let who = '';
+    try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    let d;
+    try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); }
+    catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
+    if (!d || typeof d !== 'object') return json(req, res, 400, { error: 'invalid json' });
+    if (p === '/pulsar' && String(d.action || '').trim().toLowerCase() !== 'claim') {
+      return json(req, res, 400, { error: 'action must be claim' });
+    }
+    const now = Date.now();
+    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    const wave = currentBoardWave();
+    const result = claimPulsar(pulsarState, { seat: who, answer: d.answer, raceId: d.raceId, now, currentWave: wave, approver: dynamoVotes() });
+    if (!result.ok) {
+      // Persist a recorded wrong answer so the per-seat brute-force cap survives restarts.
+      if (result.status === 400 && result.error === 'wrong answer') {
+        pulsarState = result.state;
+        try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
+      }
+      return json(req, res, result.status, { error: result.error });
+    }
+    pulsarState = result.state;
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
+    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
+  }
+  if (p === '/pulsar/approve' || p === '/pulsar/vote') {
+    if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+    let who = '';
+    try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+    if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    if (who !== DYNAMO_SEAT) { req.resume(); return json(req, res, 403, { error: 'pulsar transfer approval is the dynamo external vote only' }); }
+    let d;
+    try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); }
+    catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
+    if (!d || typeof d !== 'object') return json(req, res, 400, { error: 'invalid json' });
+    const now = Date.now();
+    const wave = currentBoardWave();
+    const result = approvePulsarTransfer(pulsarState, { approve: d.approve, transferId: d.transferId, reason: d.reason, now, currentWave: wave, by: who });
+    if (!result.ok) return json(req, res, result.status, { error: result.error });
+    pulsarState = result.state;
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
+    try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
   }
   if (p === '/pulsar/pass' || p === '/pulsar/confer' || p === '/pulsar/hammer') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -5537,7 +5618,7 @@ async function handle(req, res) {
     if (p === '/pulsar/pass') {
       const seat = pulsarSeatName(d.seat);
       if (!seat) return json(req, res, 400, { error: 'seat required' });
-      result = passPulsar(pulsarState, { seat, wave, now, by });
+      result = passPulsar(pulsarState, { seat, wave, now, by, approver: dynamoVotes() });
     } else if (p === '/pulsar/confer') {
       result = conferPulsar(pulsarState, { verdict: d.verdict, now, currentWave: wave, by });
     } else {
@@ -5549,7 +5630,7 @@ async function handle(req, res) {
     pulsarState = result.state;
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
-    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave }));
+    return json(req, res, 200, viewPulsar(pulsarState, { now, currentWave: wave, approver: pulsarApprover() }));
   }
 
   if (p === '/healthz' && (m === 'GET' || m === 'HEAD')) {
@@ -5786,7 +5867,7 @@ async function handle(req, res) {
   if (inboxM && m === 'GET') {   // a seat reads its own inbox: GET /inbox/<seat>?since=<id>
     let who; try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
     if (!who) return json(req, res, 401, { error: 'unauthorized' });
-    if (!SEAT_IDS.includes(inboxM[1]) || who !== inboxM[1]) return json(req, res, 403, { error: 'inbox is not exposed' });
+    if (!inboxSeatOk(inboxM[1]) || who !== inboxM[1]) return json(req, res, 403, { error: 'inbox is not exposed' });
     const since = url.searchParams.get('since'), all = url.searchParams.get('all') === '1', stale = url.searchParams.get('stale') === '1';
     const queue = url.searchParams.get('queue') === '1', backlog = url.searchParams.get('backlog') === '1';
     const base = since && seatInbox[who].some(l => l.id === since) ? linesAfter(seatInbox[who], since) : seatInbox[who];
@@ -5803,7 +5884,7 @@ async function handle(req, res) {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
     let who; try { who = await seatOf(req); } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
     if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
-    if (!SEAT_IDS.includes(ackM[1]) || who !== ackM[1]) { req.resume(); return json(req, res, 403, { error: 'not your inbox' }); }
+    if (!inboxSeatOk(ackM[1]) || who !== ackM[1]) { req.resume(); return json(req, res, 403, { error: 'not your inbox' }); }
     let d; try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); } catch { return json(req, res, 400, { error: 'invalid json' }); }
     const what = d && d.all === true ? 'all' : d && d.stale === true ? 'stale' : d && typeof d.id === 'string' && d.id.length <= 300 ? d.id : d && typeof d.upto === 'string' && d.upto.length <= 300 ? { upto: d.upto } : null;
     if (!what) return json(req, res, 400, { error: 'id, upto, stale, or all required' });

@@ -60,6 +60,8 @@ test('HOLD, Dist HOLD, owner-gated, parked, needs_human, and tripped cards are s
   assert.equal(backlogSkipReason(held[2]), 'hold');
   assert.equal(backlogSkipReason(held[5]), 'gated');
   assert.equal(backlogSkipReason(held[6], { tripped: new Set(['acme/app#25']) }), 'needs_human');
+  assert.equal(backlogSkipReason(card(939, { title: 'OP-PROC: every HOLD must name an issue' })), '');
+  assert.equal(backlogSkipReason(card(940, { title: 'dist hold until the owner says go' })), 'hold');
   const onlyGated = replenishWaves(seed, held.slice(0, 6), [], {});
   assert.equal(onlyGated.wave, null);
   assert.equal(onlyGated.idle, true);
@@ -222,7 +224,7 @@ function writeHolder(data, seat, wave) {
 }
 
 function freshKeys() {
-  ctx.keys = { critic: 'critic-' + crypto.randomBytes(6).toString('hex'), voice: 'voice-' + crypto.randomBytes(6).toString('hex'), forge: 'forge-' + crypto.randomBytes(6).toString('hex') };
+  ctx.keys = { critic: 'critic-' + crypto.randomBytes(6).toString('hex'), voice: 'voice-' + crypto.randomBytes(6).toString('hex'), forge: 'forge-' + crypto.randomBytes(6).toString('hex'), dynamo: 'dynamo-' + crypto.randomBytes(6).toString('hex') };
   ctx.ingest = crypto.randomBytes(32).toString('hex');
 }
 
@@ -230,7 +232,7 @@ async function boot(data, sink, extra = {}) {
   const srv = start(data, {
     INGEST_SECRET: ctx.ingest, BIFROST_WAVE_SEED: path.join(data, 'seed.json'),
     SEAT_KEYS: JSON.stringify(Object.fromEntries(Object.entries(ctx.keys).map(([k, v]) => [k, hash(v)]))),
-    SEAT_WEBHOOKS: JSON.stringify({ critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' } }),
+    SEAT_WEBHOOKS: JSON.stringify({ critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } }),
     WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf',
     ...extra,
   });
@@ -272,8 +274,61 @@ test('3 consecutive waves run on the board: seeded W1, replenished W2 and W3, th
     await sleep(600);
     assert.equal(allStored(data).filter(l => l.id === 'pulsar:confer:W1:voice').length, 1, JSON.stringify(allStored(data)));
     assert.equal(wakeIds(sink.got).filter(id => id === 'critic pulsar:confer:W1:voice').length, 1, JSON.stringify(wakeIds(sink.got)));
+    const solveRiddle = function (prompt) {
+      let m;
+      m = /Compute \((\d+) \* (\d+)\) \+ (\d+)/.exec(prompt);
+      if (m) return String(Number(m[1]) * Number(m[2]) + Number(m[3]));
+      m = /Compute \((\d+) \+ (\d+)\) \* (\d+)/.exec(prompt);
+      if (m) return String((Number(m[1]) + Number(m[2])) * Number(m[3]));
+      m = /Compute \((\d+) \* (\d+)\) - (\d+)/.exec(prompt);
+      if (m) return String(Number(m[1]) * Number(m[2]) - Number(m[3]));
+      m = /find the integer x, 0 <= x < (\d+), such that \((\d+) \* x \+ (\d+)\) mod (\d+) = (\d+)/.exec(prompt);
+      if (m) {
+        const mod = Number(m[4]);
+        for (let x = 0; x < mod; x++) if ((Number(m[2]) * x + Number(m[3])) % mod === Number(m[5])) return String(x);
+      }
+      m = /the sequence (\d+), (\d+), (\d+), (\d+), \?/.exec(prompt);
+      if (m) {
+        const s = [1, 2, 3, 4].map((i) => Number(m[i]));
+        const d = s[1] - s[0];
+        if (s[2] - s[1] === d && s[3] - s[2] === d) return String(s[3] + d);
+        return String(s[3] * (s[1] / s[0]));
+      }
+      m = /compute (\d+) XOR (\d+)/.exec(prompt);
+      if (m) return String(Number(m[1]) ^ Number(m[2]));
+      m = /compute \((\d+) AND (\d+)\) \+ \((\d+) OR (\d+)\)/.exec(prompt);
+      if (m) return String((Number(m[1]) & Number(m[2])) + (Number(m[3]) | Number(m[4])));
+      m = /token ([A-Z0-9]+)\. Read the characters at 1-based positions (\d+), (\d+), (\d+)/.exec(prompt);
+      if (m) return [2, 3, 4].map((i) => m[1][Number(m[i]) - 1]).join('');
+      m = /find the integer n, 0 <= n < (\d+), such that n mod (\d+) = (\d+) and n mod (\d+) = (\d+)/.exec(prompt);
+      if (m) {
+        for (let n = 0; n < Number(m[1]); n++) if (n % Number(m[2]) === Number(m[3]) && n % Number(m[4]) === Number(m[5])) return String(n);
+      }
+      throw new Error('cannot solve prompt: ' + prompt);
+    }
+    const claim = async (s, seat, prompt) => {
+      const r = await fetch(s.base + '/pulsar/claim', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + ctx.keys[seat], 'content-type': 'application/json' },
+        body: JSON.stringify({ answer: solveRiddle(prompt) }),
+      });
+      const claimed = await r.json();
+      if (r.status !== 200) return { status: r.status, body: claimed };
+      // Blaze 2026-12-28: the solve is pending until Dynamo's external vote approves the transfer.
+      if (claimed.holder !== null || !claimed.pendingTransfer) return { status: 500, body: claimed };
+      const v = await fetch(s.base + '/pulsar/approve', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + ctx.keys.dynamo, 'content-type': 'application/json' },
+        body: JSON.stringify({ approve: true, transferId: claimed.pendingTransfer.id }),
+      });
+      return { status: v.status, body: await v.json() };
+    };
     let out = await confer(srv);
     assert.equal(out.status, 200, JSON.stringify(out.body) + srv.logs());
+    assert.equal(out.body.holder, null, 'confer opens riddle race (#208)');
+    assert.equal(out.body.race.wave, 'W2');
+    out = await claim(srv, 'forge', out.body.race.prompt);
+    assert.equal(out.status, 200, JSON.stringify(out.body));
     assert.equal(out.body.holder.wave, 'W2');
     leads.push('pulsar:lead:W2:' + out.body.holder.seat);
     await sleep(600);
@@ -290,6 +345,10 @@ test('3 consecutive waves run on the board: seeded W1, replenished W2 and W3, th
     await sleep(600);
     assert.equal(allStored(data).filter(l => l.id === 'pulsar:confer:W2:' + leads[0].split(':')[3]).length, 1, JSON.stringify(pulsarIds(allStored(data), 'pulsar:')));
     out = await confer(srv);
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    assert.equal(out.body.holder, null, 'confer opens riddle race (#208)');
+    assert.equal(out.body.race.wave, 'W3');
+    out = await claim(srv, 'voice', out.body.race.prompt);
     assert.equal(out.status, 200, JSON.stringify(out.body));
     assert.equal(out.body.holder.wave, 'W3');
     leads.push('pulsar:lead:W3:' + out.body.holder.seat);

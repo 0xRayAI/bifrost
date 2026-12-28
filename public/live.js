@@ -540,6 +540,129 @@
     return brand.logo || '';
   }
 
+
+  /* Earpiece pulse (xray#607 Pass 2). Pure view of GET /clock. No DOM, no timers. */
+  // The freshness window is the poll interval plus slack, so a steady beat stream never
+  // hides between polls (Critic Strict FIX on #213). Age is measured against the server
+  // clock (the GET /clock Date header) when the page passes it, not the viewer's clock.
+  var EARPIECE_POLL_MS = 15000;
+  var EARPIECE_FRESH_MS = EARPIECE_POLL_MS + 5000;
+  var EARPIECE_YT = /^https:\/\/youtu\.be\/[A-Za-z0-9_-]{11}$/;
+  function earpieceHref(url) {
+    if (typeof url !== 'string' || url.length > 128) return '';
+    return EARPIECE_YT.test(url) ? url : '';
+  }
+  function earpieceServerNow(dateHeader, clientNowMs) {
+    var at = Date.parse(dateHeader || '');
+    return isFinite(at) ? at : clientNowMs;
+  }
+  function earpieceView(payload, nowMs) {
+    var state = payload && payload.state;
+    if (!state || state.playing !== true) return null;
+    var at = Date.parse(state.updatedAt || (payload && payload.updatedAt) || '');
+    if (!isFinite(at)) return null;
+    var age = nowMs - at;
+    if (age > EARPIECE_FRESH_MS || age < -EARPIECE_FRESH_MS) return null;
+    var accents = [];
+    var src = state.syncopation && Array.isArray(state.syncopation.accents) ? state.syncopation.accents : [];
+    for (var i = 0; i < src.length && accents.length < 16; i++) {
+      var n = Number(src[i]);
+      if (!isFinite(n)) n = 0;
+      if (n < 0) n = 0;
+      if (n > 1) n = 1;
+      accents.push(n);
+    }
+    var href = earpieceHref(state.youtubeUrl);
+    var bpm = Number(state.bpm);
+    var beatMs = isFinite(bpm) && bpm >= 20 && bpm <= 300 ? Math.round(60000 / bpm) : 0;
+    var title = typeof state.title === 'string' ? state.title.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 80) : '';
+    if (href && !title) title = 'Now playing';
+    return {
+      wave: state.wave == null ? '' : String(state.wave).slice(0, 32),
+      bpm: state.bpm,
+      meter: state.meter == null ? '' : String(state.meter).slice(0, 8),
+      bar: state.bar,
+      beat: state.beat,
+      section: state.section == null ? '' : String(state.section).slice(0, 16),
+      accents: accents,
+      kick: state.kick === true,
+      drop: state.drop === true,
+      href: href,
+      title: href ? title : '',
+      beatMs: beatMs,
+      remainMs: Math.max(0, EARPIECE_FRESH_MS - Math.max(0, age)),
+      positionMs: state.positionMs,
+      updatedAt: state.updatedAt || (payload && payload.updatedAt) || null,
+      playing: true
+    };
+  }
+
+
+  /* Beat-by-beat cursor between GET /clock polls. Pure: no DOM, no timers. */
+  var EARPIECE_PLAY_POLL_MS = 5000;
+  function earpieceStep(state, nowMs) {
+    var idle = { active: false, reason: 'stopped' };
+    if (!state || state.playing !== true) return idle;
+    var at = Date.parse(state.updatedAt || '');
+    if (!isFinite(at)) return idle;
+    var age = nowMs - at;
+    if (age > EARPIECE_FRESH_MS || age < -EARPIECE_FRESH_MS) return { active: false, reason: 'stale' };
+    if (age < 0) age = 0;
+    var bpm = Number(state.bpm);
+    if (!isFinite(bpm)) bpm = 120;
+    if (bpm < 20) bpm = 20;
+    if (bpm > 300) bpm = 300;
+    var beatMs = 60000 / bpm;
+    var meter = typeof state.meter === 'string' ? state.meter : '4/4';
+    var num = parseInt(String(meter).split('/')[0], 10);
+    if (!isFinite(num) || num < 1) num = 4;
+    if (num > 32) num = 32;
+    var bar = Number.isInteger(state.bar) && state.bar >= 1 ? state.bar : 1;
+    var beat = Number.isInteger(state.beat) && state.beat >= 1 ? state.beat : 1;
+    if (beat > num) beat = num;
+    var pos = Number(state.positionMs);
+    var offset = (isFinite(pos) && pos >= 0) ? (pos % beatMs) : 0;
+    var progressed = offset + age;
+    var beatsAdvanced = Math.floor(progressed / beatMs);
+    var phase = (progressed - beatsAdvanced * beatMs) / beatMs;
+    if (phase < 0) phase = 0;
+    if (phase >= 1) phase = 0;
+    var abs = (beat - 1) + beatsAdvanced;
+    var newBeat = (abs % num) + 1;
+    var newBar = bar + Math.floor(abs / num);
+    var accents = [];
+    // The page passes earpieceView output (top-level accents); raw /clock state nests them in syncopation.
+    var accentSource = state.accents ?? state.syncopation?.accents;
+    var src = Array.isArray(accentSource) ? accentSource : [];
+    for (var i = 0; i < src.length && accents.length < 16; i++) accents.push(src[i]);
+    var n = accents.length;
+    var activeAccent = -1;
+    var stepMs = beatMs;
+    if (n > 0) {
+      var inBar = ((newBeat - 1) + phase) / num;
+      activeAccent = Math.floor(inBar * n);
+      if (activeAccent < 0) activeAccent = 0;
+      if (activeAccent >= n) activeAccent = n - 1;
+      stepMs = (beatMs * num) / n;
+    }
+    var into = progressed % stepMs;
+    var nextStepMs = stepMs - into;
+    if (!(nextStepMs > 1)) nextStepMs = stepMs;
+    return {
+      active: true,
+      bpm: bpm,
+      beatMs: beatMs,
+      beatsPerBar: num,
+      bar: newBar,
+      beat: newBeat,
+      phase: phase,
+      activeAccent: activeAccent,
+      accentCount: n,
+      nextStepMs: nextStepMs,
+      remainMs: Math.max(0, EARPIECE_FRESH_MS - age)
+    };
+  }
+
   root.LiveMesh = {
     SOURCES: SOURCES, POLL_MS: POLL_MS, PING_MS: PING_MS, AGENTS: AGENTS, SEAT_NAMES: SEAT_NAMES, COLOR: COLOR,
     LABEL: LABEL, SUB: SUB, SQUARE: SQUARE, HUB: HUB, SATS: SATS, EDGES: EDGES, KIND_WORD: KIND_WORD,
@@ -554,6 +677,7 @@
     spectrumTrail: spectrumTrail, packetCore: packetCore, aspectFit: aspectFit,
     activityDetail: activityDetail,
     GLYPH: GLYPH, MARK_PATH: MARK_PATH, activeSeats: activeSeats, recentItems: recentItems, BOT_IMAGES: BOT_IMAGES, BLACKOUT_UNTIL: BLACKOUT_UNTIL,
-    countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow
+    countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow,
+    earpieceView: earpieceView, earpieceHref: earpieceHref, earpieceServerNow: earpieceServerNow, earpieceStep: earpieceStep, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS, EARPIECE_PLAY_POLL_MS: EARPIECE_PLAY_POLL_MS
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

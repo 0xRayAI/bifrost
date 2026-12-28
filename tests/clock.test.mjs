@@ -271,6 +271,8 @@ test('gated board (LIVE_PUBLIC=0): GET /clock honors the board read gate', async
     await srv.ready;
     assert.equal((await fetch(srv.base + '/clock')).status, 401);
     assert.equal((await fetch(srv.base + '/clock', { headers: bearer(K.forge) })).status, 200);
+    assert.equal((await fetch(srv.base + '/pulsar')).status, 401);
+    assert.equal((await fetch(srv.base + '/pulsar', { headers: bearer(K.forge) })).status, 200);
     assert.equal((await post(srv.base, beat(), bearer(K.sound))).status, 200);
   } finally { await stop(srv); }
 });
@@ -289,6 +291,13 @@ test('legacy POST /clock from the CoS clock seat still starts the timed run', as
     const empty = await fetch(srv.base + '/clock', { method: 'POST', headers: bearer(K.forge) });
     assert.equal(empty.status, 403);
     assert.equal((await empty.json()).error, 'not a clock seat');
+    const beforeBeat = await (await fetch(srv.base + '/clock')).json();
+    const beatRun = await post(srv.base, beat(), bearer(blinky));
+    assert.equal(beatRun.status, 403);
+    assert.equal(beatRun.json.error, 'clock is sound or owner only');
+    assert.equal(beatRun.json.started, undefined);
+    const afterBeat = await (await fetch(srv.base + '/clock')).json();
+    assert.deepEqual(afterBeat.state, beforeBeat.state);
     assert.equal((await post(srv.base, beat(), bearer(K.sound))).status, 200);
   } finally { await stop(srv); }
 });

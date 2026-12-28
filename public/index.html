@@ -600,6 +600,26 @@ footer a { color: var(--foot); }
   #log li { grid-template-columns: 18ch 1fr; }
   #log .who { display: none; }
 }
+
+.earpiece { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 0; font-size: 12px; color: var(--text); }
+.earpiece[hidden] { display: none !important; }
+.earpiece-label { font-size: 11px; font-weight: 700; letter-spacing: .08em; padding: 3px 8px; border-radius: 999px;
+  color: var(--on); border: 1px solid var(--spectrum-edge); background: var(--spectrum-bg); }
+.earpiece-meta { color: var(--label-sub, var(--text)); }
+.earpiece-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; }
+.earpiece-bars i { display: block; width: 3px; border-radius: 1px; background: var(--spectrum-edge); min-height: 2px; }
+.earpiece a { color: var(--badge-held-fg); }
+.earpiece-bars.beat i { animation: earpiece-beat var(--earpiece-beat, 500ms) ease-in-out infinite alternate; transform-origin: bottom; }
+@keyframes earpiece-beat { from { transform: scaleY(1); } to { transform: scaleY(.45); } }
+.earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label { animation: earpiece-flash .45s ease-out 1; }
+@keyframes earpiece-flash { from { filter: brightness(1.8); } to { filter: none; } }
+.earpiece-label.pulse { animation: earpiece-breathe var(--earpiece-beat-ms, 500ms) ease-in-out infinite; }
+.earpiece-bars i.on { outline: 1px solid var(--on); animation: earpiece-breathe var(--earpiece-beat-ms, 500ms) ease-in-out infinite; }
+@keyframes earpiece-breathe { 0%, 100% { transform: scaleY(1); opacity: .72; } 45% { transform: scaleY(1.18); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .earpiece.kick .earpiece-label, .earpiece.drop .earpiece-label, .earpiece-bars.beat i,
+  .earpiece-label.pulse, .earpiece-bars i.on { animation: none; }
+}
 </style>
 </head>
 <body>
@@ -619,6 +639,7 @@ footer a { color: var(--foot); }
     </div>
     <p class="status" id="status">Loading…</p>
     <p class="fresh" id="fresh"><span class="fresh-dot"></span><span id="freshText">Loading…</span></p>
+    <div class="earpiece" id="earpiece" hidden aria-live="off"></div>
     <p id="shellBanner" class="shell-banner" hidden><button type="button" id="shellRefresh">New board version — Refresh</button></p>
   </header>
 
@@ -733,6 +754,122 @@ footer a { color: var(--foot); }
 })();
 </script>
 <script src="live.js"></script>
+<script>
+(function () {
+  'use strict';
+  var L = window.LiveMesh;
+  var box = document.getElementById('earpiece');
+  if (!box || !L || typeof L.earpieceView !== 'function' || typeof L.earpieceStep !== 'function') return;
+  var decay = 0, stepTimer = 0, pollTimer = 0;
+  var latest = null;
+  var clockSkew = 0;
+  var metaEl = null, barsEl = null, labelEl = null;
+  var reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  function clearTimers() {
+    if (decay) { clearTimeout(decay); decay = 0; }
+    if (stepTimer) { clearTimeout(stepTimer); stepTimer = 0; }
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+  }
+  function hide() {
+    clearTimers();
+    latest = null;
+    metaEl = null; barsEl = null; labelEl = null;
+    box.hidden = true;
+    box.className = 'earpiece';
+    box.style.removeProperty('--earpiece-beat-ms');
+    while (box.firstChild) box.removeChild(box.firstChild);
+  }
+  function span(cls, text) {
+    var el = document.createElement('span');
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function paintStep() {
+    if (!latest || document.hidden) return;
+    var step = L.earpieceStep(latest, Date.now() + clockSkew);
+    if (!step || !step.active) { hide(); schedulePoll(false); return; }
+    box.style.setProperty('--earpiece-beat-ms', Math.round(step.beatMs) + 'ms');
+    if (labelEl) labelEl.className = 'earpiece-label' + (reduced ? '' : ' pulse');
+    var bits = [];
+    if (latest.wave) bits.push(latest.wave);
+    if (step.bpm != null) bits.push(Math.round(step.bpm) + ' bpm');
+    if (latest.meter) bits.push(latest.meter);
+    bits.push(step.bar + ':' + step.beat);
+    if (latest.section) bits.push(latest.section);
+    if (latest.kick) bits.push('kick');
+    if (latest.drop) bits.push('drop');
+    if (metaEl) metaEl.textContent = bits.join(' · ');
+    if (barsEl) {
+      var kids = barsEl.children;
+      for (var i = 0; i < kids.length; i++) {
+        kids[i].className = (i === step.activeAccent && !reduced) ? 'on' : '';
+      }
+    }
+    if (stepTimer) clearTimeout(stepTimer);
+    stepTimer = setTimeout(paintStep, Math.max(30, Math.round(step.nextStepMs)));
+  }
+  function render(view) {
+    latest = view;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    box.className = 'earpiece' + (view.kick ? ' kick' : '') + (view.drop ? ' drop' : '');
+    labelEl = span('earpiece-label', 'Earpiece');
+    box.appendChild(labelEl);
+    metaEl = span('earpiece-meta', '');
+    box.appendChild(metaEl);
+    barsEl = null;
+    if (view.accents.length) {
+      barsEl = span('earpiece-bars' + (view.beatMs ? ' beat' : ''), null);
+      barsEl.setAttribute('aria-hidden', 'true');
+      if (view.beatMs) barsEl.style.setProperty('--earpiece-beat', view.beatMs + 'ms');
+      for (var i = 0; i < view.accents.length; i++) {
+        var bar = document.createElement('i');
+        bar.style.height = Math.max(2, Math.round(view.accents[i] * 16)) + 'px';
+        barsEl.appendChild(bar);
+      }
+      box.appendChild(barsEl);
+    }
+    if (view.href && view.href.indexOf('https://') === 0 && L.earpieceHref(view.href)) {
+      var a = document.createElement('a');
+      a.href = view.href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = view.title || 'Now playing';
+      box.appendChild(a);
+    }
+    box.hidden = false;
+    if (decay) clearTimeout(decay);
+    decay = setTimeout(function () { hide(); schedulePoll(false); }, view.remainMs || 0);
+    paintStep();
+  }
+  function schedulePoll(playing) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+    if (document.hidden) return;
+    var ms = playing ? (L.EARPIECE_PLAY_POLL_MS || 5000) : (L.EARPIECE_POLL_MS || 15000);
+    pollTimer = setTimeout(pollEarpiece, ms);
+  }
+  function pollEarpiece() {
+    var srvNow = 0;
+    if (document.hidden) { hide(); return; }
+    fetch('/clock', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
+      srvNow = L.earpieceServerNow(r.headers.get('Date'), Date.now());
+      clockSkew = (srvNow || Date.now()) - Date.now();
+      return r.ok ? r.json() : null;
+    }).then(function (d) {
+      if (document.hidden) { hide(); return; }
+      var view = d ? L.earpieceView(d, srvNow || Date.now()) : null;
+      if (!view) { hide(); schedulePoll(false); }
+      else { render(view); schedulePoll(true); }
+    }).catch(function () { hide(); schedulePoll(false); });
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) hide();
+    else pollEarpiece();
+  });
+  pollEarpiece();
+})();
+</script>
+
 <script src="live-config.js"></script>
 <script src="fleet.js"></script>
 <script src="site-config.js"></script>

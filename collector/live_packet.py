@@ -416,7 +416,7 @@ _NO_WORK_OWED = re.compile(
     r"|\bno\s+(?:further|more)\s+(?:work|action|changes?)\s+(?:is\s+)?(?:owed|needed|required)\b", re.I)
 _ACCEPTANCE_MET = re.compile(r"\bacceptance\s+(?:is\s+|was\s+)?(?:already\s+)?(?:met|satisfied|complete|completed)\b", re.I)
 _NOT_DELIVERED = re.compile(
-    r"\b(?:not|never|will be|to be|needs? to be|should be|if|unless|once)\s+(?:(?:yet|already|been|fully)\s+)*"
+    r"\b(?:not|never|isn't|wasn't|hasn't\s+been|haven't|will be|to be|needs? to be|should be|if|unless|once)\s+(?:(?:yet|already|been|fully)\s+)*"
     r"(?:delivered|posted|shared|published|answered|provided)\b|\bacceptance\s+(?:is\s+)?not\s+met\b", re.I)
 
 

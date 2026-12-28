@@ -35,6 +35,20 @@ class DeliveredRequest200(unittest.TestCase):
         self.assertFalse(c.get("delivered_t"))
         self.assertTrue(c.get("issue_ask_t"))
 
+    def test_contraction_negations_do_not_stamp_delivered(self):
+        t = self.t
+        phrases = [
+            "This isn't delivered. No code changes owed.\n\n— 0xRay Voice",
+            "This wasn't delivered. No engineering work owed.\n\n— 0xRay Voice",
+            "This hasn't been delivered. No code changes owed.\n\n— 0xRay Voice",
+            "We haven't delivered it. No code changes owed.\n\n— 0xRay Voice",
+        ]
+        for i, body in enumerate(phrases):
+            n = 1610 + i
+            self.issue(n, "## Packet\n- raci: R=voice A=critic\n")
+            t.add(n, "htafolla", body, 10 + i)
+            self.assertFalse(t.cards()[n].get("delivered_t"), body)
+
     def test_ask_is_recorded_even_without_an_earlier_reply(self):
         t = self.t
         self.issue(1602, "## Packet\n- raci: R=voice A=critic\n")

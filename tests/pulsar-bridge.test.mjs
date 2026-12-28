@@ -116,14 +116,14 @@ async function scenario({ closed, holder, webhooks = true, extra = {} }, fn) {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-pulsar-bridge-'));
   const seedFile = fixture(data, { closed, holder });
   const sink = await sinkServer();
-  const keys = { critic: 'critic-' + crypto.randomBytes(6).toString('hex'), voice: 'voice-' + crypto.randomBytes(6).toString('hex'), forge: 'forge-' + crypto.randomBytes(6).toString('hex') };
+  const keys = { critic: 'critic-' + crypto.randomBytes(6).toString('hex'), voice: 'voice-' + crypto.randomBytes(6).toString('hex'), forge: 'forge-' + crypto.randomBytes(6).toString('hex'), dynamo: 'dynamo-' + crypto.randomBytes(6).toString('hex') };
   const ingest = crypto.randomBytes(32).toString('hex');
-  const hooks = webhooks ? { critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' } } : { forge: { url: sink.url + '/forge' } };
+  const hooks = webhooks ? { critic: { url: sink.url + '/critic' }, voice: { url: sink.url + '/voice' }, forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } } : { forge: { url: sink.url + '/forge' }, dynamo: { url: sink.url + '/dynamo' } };
   const srv = start(data, {
     INGEST_SECRET: ingest, BIFROST_WAVE_SEED: seedFile,
     SEAT_KEYS: JSON.stringify(Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, hash(v)]))),
     SEAT_WEBHOOKS: JSON.stringify(hooks),
-    WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf',
+    WAKE_KEY_CRITIC: 'kc', WAKE_KEY_VOICE: 'kv', WAKE_KEY_FORGE: 'kf', WAKE_KEY_DYNAMO: 'kd',
     ...extra,
   });
   try {
@@ -186,26 +186,25 @@ test('an active hold (awaitingConfer false) writes no confer line', async () => 
 });
 
 for (const verdict of ['yes', 'no']) {
-  test('POST /pulsar/confer ' + verdict + ' acks the confer line and gives the rotated holder one pulsar:lead line + wake', async () => {
+  test('POST /pulsar/confer ' + verdict + ' acks the confer line and opens one pulsar:race line + wake (#208)', async () => {
     await scenario({ closed: true }, async ({ srv, data, sink, keys }) => {
       await pulsar(srv);
       await sleep(300);
       assert.equal(pulsarRows(stored(data, 'critic'), 'pulsar:confer:').length, 1);
       const out = await confer(srv, keys.critic, verdict);
       assert.equal(out.status, 200, JSON.stringify(out.body) + srv.logs());
-      const next = out.body.holder;
-      assert.ok(next, 'confer picks a holder');
-      assert.equal(next.wave, 'W3');
+      assert.equal(out.body.holder, null, 'confer opens a riddle race instead of auto-picking');
+      assert.ok(out.body.race && out.body.race.open === true && out.body.race.wave === 'W3');
       await pulsar(srv);
       await sleep(400);
       assert.equal(acked(data, 'critic').has('pulsar:confer:W2:voice'), true, 'stale confer line acked');
       const openCritic = await openInbox(srv, 'critic', keys.critic);
       assert.equal(openCritic.some(l => l.id === 'pulsar:confer:W2:voice'), false);
-      const leadId = 'pulsar:lead:W3:' + next.seat;
-      const leads = pulsarRows(stored(data, next.seat), 'pulsar:lead:');
-      assert.equal(leads.length, 1, JSON.stringify(stored(data, next.seat)));
-      assert.equal(leads[0].id, leadId);
-      assert.equal(wakeIds(sink.got, next.seat).filter(id => id === leadId).length, 1, JSON.stringify(sink.got));
+      const raceId = 'pulsar:race:W3:critic';
+      const races = pulsarRows(stored(data, 'critic'), 'pulsar:race:');
+      assert.equal(races.length, 1, JSON.stringify(stored(data, 'critic')));
+      assert.equal(races[0].id, raceId);
+      assert.equal(wakeIds(sink.got, 'critic').filter(id => id === raceId).length, 1, JSON.stringify(sink.got));
       // critic re-claiming later is refused by the pulsar itself; nothing new is written
       assert.equal(pulsarRows(stored(data, 'critic'), 'pulsar:confer:').length, 1);
     });
@@ -213,12 +212,20 @@ for (const verdict of ['yes', 'no']) {
 }
 
 test('POST /pulsar/pass gives the new holder one pulsar:lead line and wakes once', async () => {
-  await scenario({ closed: false, holder: null }, async ({ srv, data, sink, ingest }) => {
+  await scenario({ closed: false, holder: null }, async ({ srv, data, sink, ingest, keys }) => {
+    const dynamoKey = keys.dynamo;
     const res = await fetch(srv.base + '/pulsar/pass', { method: 'POST', headers: { 'x-live-ingest': ingest, 'content-type': 'application/json' }, body: JSON.stringify({ seat: 'forge' }) });
     const body = await res.json();
     assert.equal(res.status, 200, JSON.stringify(body) + srv.logs());
-    assert.equal(body.holder.seat, 'forge');
-    const wave = body.holder.wave;
+    // Blaze 2026-12-28: a pass is a pending transfer until Dynamo's external vote.
+    assert.equal(body.holder, null, 'pass waits for Dynamo approval');
+    assert.equal(body.pendingTransfer.to, 'forge');
+    assert.equal(body.pendingTransfer.kind, 'pass');
+    const vote = await fetch(srv.base + '/pulsar/approve', { method: 'POST', headers: { authorization: 'Bearer ' + dynamoKey, 'content-type': 'application/json' }, body: JSON.stringify({ approve: true }) });
+    const voted = await vote.json();
+    assert.equal(vote.status, 200, JSON.stringify(voted) + srv.logs());
+    assert.equal(voted.holder.seat, 'forge');
+    const wave = voted.holder.wave;
     await pulsar(srv);
     await pulsar(srv);
     await sleep(400);
@@ -240,7 +247,8 @@ test('no SEAT_WEBHOOKS entry for critic or the holder: lines are still written a
     assert.equal(out.status, 200, JSON.stringify(out.body));
     await sleep(200);
     assert.equal(acked(data, 'critic').has('pulsar:confer:W2:voice'), true);
-    assert.equal(pulsarRows(stored(data, out.body.holder.seat), 'pulsar:lead:').length, 1);
+    assert.equal(out.body.holder, null);
+    assert.equal(pulsarRows(stored(data, 'critic'), 'pulsar:race:').length, 1);
     assert.equal((await fetch(srv.base + '/healthz')).ok, true);
   });
 });

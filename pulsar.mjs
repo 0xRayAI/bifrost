@@ -2,8 +2,12 @@
 // Pure transitions: callers pass the current board wave and the clock.
 // The wave window stays in wave-schedule.mjs. This module only keeps the table.
 
+import crypto from 'node:crypto';
+
 export const MARK = '\u{1F52B}';
 export const HISTORY_CAP = 40;
+/** Wrong answers allowed per seat per Blastr Run before that seat is out of the race. */
+export const RACE_MISS_CAP = 3;
 
 const WEEKDAY = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 
@@ -44,7 +48,7 @@ export function nextMondayNineChicago(fromMs) {
 }
 
 export function emptyPulsar() {
-  return { holder: null, table: {}, history: [], lastConfer: null };
+  return { holder: null, table: {}, history: [], lastConfer: null, race: null, pendingTransfer: null, algo: { last: null, next: null, epoch: 0 } };
 }
 
 function clone(state) {
@@ -72,6 +76,238 @@ function iso(now) {
 function note(state, receipt) {
   state.history.push(receipt);
   if (state.history.length > HISTORY_CAP) state.history = state.history.slice(-HISTORY_CAP);
+}
+
+/** Normalize a riddle answer before hashing/comparing. */
+export function normalizeAnswer(raw) {
+  return String(raw ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/** SHA-256 hex digest of a normalized riddle answer. */
+export function hashAnswer(answer) {
+  return crypto.createHash('sha256').update(normalizeAnswer(answer)).digest('hex');
+}
+
+/** SHA-256 hex digest of `salt:normalizedAnswer` (salted Blastr Run answer hash). */
+export function hashSaltedAnswer(salt, answer) {
+  return crypto.createHash('sha256').update(String(salt || '') + ':' + normalizeAnswer(answer)).digest('hex');
+}
+
+function answersMatch(race, submittedAnswer) {
+  const expectedHash = race && race.answerHash;
+  if (!expectedHash || typeof expectedHash !== 'string') return false;
+  const got = race.salt ? hashSaltedAnswer(race.salt, submittedAnswer) : hashAnswer(submittedAnswer);
+  if (got.length !== expectedHash.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(got, 'utf8'), Buffer.from(expectedHash, 'utf8'));
+}
+
+function gcd(a, b) { while (b) { [a, b] = [b, a % b]; } return a; }
+
+/**
+ * Hidden Blastr Run discovery engine: distinct algorithm families. Each builds a public clue
+ * plus the private answer from random bytes. The family index is server-internal only.
+ */
+export const BLASTR_FAMILIES = [
+  // 0: modular linear transform
+  (b) => {
+    const m = 11 + (b[0] % 19);
+    let a = 2 + (b[1] % (m - 2));
+    let guard = 0;
+    while (gcd(a, m) !== 1 && guard++ < 64) a = a + 1 > m - 1 ? 2 : a + 1;
+    if (gcd(a, m) !== 1) a = 1;
+    const c = b[2] % m;
+    const x = b[3] % m;
+    const r = (a * x + c) % m;
+    return { prompt: `Blastr Run: find the integer x, 0 <= x < ${m}, such that (${a} * x + ${c}) mod ${m} = ${r}. Reply with the integer only.`, answer: String(x) };
+  },
+  // 1: sequence-rule deduction (arithmetic or geometric)
+  (b) => {
+    const start = 2 + (b[0] % 9);
+    if (b[3] % 2 === 0) {
+      const d = 2 + (b[1] % 8);
+      const seq = [0, 1, 2, 3].map((i) => start + i * d);
+      return { prompt: `Blastr Run: the sequence ${seq.join(', ')}, ? follows one rule. Reply with the next term as an integer only.`, answer: String(start + 4 * d) };
+    }
+    const q = 2 + (b[2] % 2);
+    const seq = [0, 1, 2, 3].map((i) => start * q ** i);
+    return { prompt: `Blastr Run: the sequence ${seq.join(', ')}, ? follows one rule. Reply with the next term as an integer only.`, answer: String(start * q ** 4) };
+  },
+  // 2: bitwise relation
+  (b) => {
+    const x = 20 + (b[0] % 200);
+    const y = 20 + (b[1] % 200);
+    if (b[2] % 2 === 0) return { prompt: `Blastr Run: compute ${x} XOR ${y}. Reply with the integer only.`, answer: String(x ^ y) };
+    return { prompt: `Blastr Run: compute (${x} AND ${y}) + (${x} OR ${y}). Reply with the integer only.`, answer: String((x & y) + (x | y)) };
+  },
+  // 3: indexed token extraction
+  (b) => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let token = '';
+    for (let i = 0; i < 10; i++) token += alphabet[b[i] % alphabet.length];
+    const pos = [1 + (b[10] % 10), 1 + (b[11] % 10), 1 + (b[12] % 10)];
+    const answer = pos.map((q) => token[q - 1]).join('');
+    return { prompt: `Blastr Run: token ${token}. Read the characters at 1-based positions ${pos.join(', ')} in that order and join them. Reply with the 3 characters only.`, answer };
+  },
+  // 4: multi-constraint modular logic (coprime moduli, unique solution)
+  (b) => {
+    const pairs = [[3, 5], [4, 7], [5, 6], [5, 7], [4, 9], [7, 8]];
+    const [m1, m2] = pairs[b[0] % pairs.length];
+    const n = b[1] % (m1 * m2);
+    return { prompt: `Blastr Run: find the integer n, 0 <= n < ${m1 * m2}, such that n mod ${m1} = ${n % m1} and n mod ${m2} = ${n % m2}. Reply with the integer only.`, answer: String(n) };
+  },
+];
+export const BLASTR_FAMILY_COUNT = BLASTR_FAMILIES.length;
+
+function algoState(state) {
+  if (!state.algo || typeof state.algo !== 'object') state.algo = { last: null, next: null, epoch: 0 };
+  return state.algo;
+}
+
+/** Pick the family for a new race: the rotated next family if set, else a random start. Never the previous family. */
+function pickFamily(state) {
+  const a = algoState(state);
+  const n = BLASTR_FAMILY_COUNT;
+  let idx;
+  if (Number.isInteger(a.next)) idx = ((a.next % n) + n) % n;
+  else idx = crypto.randomBytes(1)[0] % n;
+  if (Number.isInteger(a.last) && idx === a.last) idx = (idx + 1) % n;
+  a.last = idx;
+  a.next = null;
+  return idx;
+}
+
+/** Rotate to a different family for the next Blastr Run and bump the epoch. */
+function rotateAlgo(state) {
+  const a = algoState(state);
+  const n = BLASTR_FAMILY_COUNT;
+  const last = Number.isInteger(a.last) ? a.last : -1;
+  const step = 1 + (crypto.randomBytes(1)[0] % (n - 1));
+  a.next = (((last + step) % n) + n) % n;
+  a.epoch = (Number(a.epoch) || 0) + 1;
+}
+
+/**
+ * Legacy arithmetic generator kept for callers/tests that inject a seed.
+ * The live Blastr Run uses the hidden rotating engine in makeRace.
+ */
+export function generateRiddle({ wave = '', seed = '' } = {}) {
+  const material = seed ? String(seed) : `${wave}:${crypto.randomBytes(8).toString('hex')}`;
+  const digest = crypto.createHash('sha256').update(material).digest();
+  const a = 11 + (digest[0] % 39); // 11..49
+  const b = 7 + (digest[1] % 23);  // 7..29
+  const c = 3 + (digest[2] % 17);  // 3..19
+  const kind = digest[3] % 3;
+  if (kind === 0) {
+    return { prompt: `Compute (${a} * ${b}) + ${c}. Reply with the integer only.`, answer: String(a * b + c) };
+  }
+  if (kind === 1) {
+    return { prompt: `Compute (${a} + ${b}) * ${c}. Reply with the integer only.`, answer: String((a + b) * c) };
+  }
+  return { prompt: `Compute (${a} * ${c}) - ${b}. Reply with the integer only.`, answer: String(a * c - b) };
+}
+
+function makeRace(state, wave, now, { seed, riddle, generator } = {}) {
+  const w = String(wave);
+  const salt = crypto.randomBytes(16).toString('hex');
+  let built;
+  let algoIndex = null;
+  if (riddle && typeof riddle === 'object' && riddle.prompt != null && riddle.answer != null) {
+    built = { prompt: String(riddle.prompt), answer: String(riddle.answer) };
+  } else if (typeof generator === 'function') {
+    built = generator({ wave: w, now });
+  } else if (seed) {
+    built = generateRiddle({ wave: w, seed });
+  } else {
+    algoIndex = pickFamily(state);
+    built = BLASTR_FAMILIES[algoIndex](crypto.randomBytes(16));
+  }
+  const prompt = String(built && built.prompt || '').trim();
+  const answer = String(built && built.answer || '').trim();
+  const nonce = crypto.randomBytes(4).toString('hex');
+  return {
+    id: `race:${w}:${nonce}`,
+    wave: w,
+    openedAt: iso(now),
+    prompt,
+    answerHash: hashSaltedAnswer(salt, answer),
+    salt,
+    algoIndex,
+    winner: null,
+    wonAt: null,
+  };
+}
+
+function viewRace(race, holder, currentWave, pending) {
+  if (!race || typeof race !== 'object' || !race.id || !race.wave) return null;
+  const open = !race.winner && !holder && !pending && (!currentWave || String(race.wave) === String(currentWave));
+  return {
+    id: race.id,
+    wave: race.wave,
+    openedAt: race.openedAt || null,
+    prompt: race.prompt || '',
+    winner: race.winner || null,
+    wonAt: race.wonAt || null,
+    open,
+  };
+}
+
+function viewPending(p) {
+  if (!p || typeof p !== 'object' || !p.id || !p.to) return null;
+  return {
+    id: String(p.id),
+    wave: String(p.wave || ''),
+    from: p.from ? String(p.from) : null,
+    to: String(p.to),
+    kind: p.kind === 'pass' ? 'pass' : 'race',
+    raceId: p.raceId ? String(p.raceId) : null,
+    proposedAt: p.proposedAt || null,
+    status: 'pending_dynamo',
+  };
+}
+
+function pendingOf(state) {
+  const p = state && state.pendingTransfer;
+  return p && typeof p === 'object' && p.id && p.status === 'pending_dynamo' ? p : null;
+}
+
+/**
+ * Critic Strict FIX (review 6530820137) #2: a transfer proposed in a wave that has closed is expired, recorded in
+ * history, and cleared, so the next wave gets its Blastr Run and a late vote cannot crown a stale wave.
+ * Returns the expired transfer, or null when nothing changed.
+ */
+function expireStalePending(state, currentWave, now) {
+  const p = pendingOf(state);
+  if (!p || !currentWave || String(p.wave) === String(currentWave)) return null;
+  note(state, { kind: 'transfer_expired', transferId: p.id, seat: p.to, from: p.from || null, wave: p.wave, raceId: p.raceId || null, reason: 'wave closed', nextWave: String(currentWave), at: iso(now) });
+  state.pendingTransfer = null;
+  if (state.race && String(state.race.wave) === String(p.wave)) state.race = null;
+  return p;
+}
+
+/**
+ * Critic Strict FIX (review 6530820137) #1: with no Dynamo approver configured (no dynamo seat key or no dynamo wake),
+ * nobody can vote, so a transfer applies directly instead of parking as pending forever. The receipt says why.
+ */
+function directTransfer(state, { wave, to, kind, raceId, now }) {
+  give(state, to, wave, now);
+  if (kind === 'pass' && state.race && !state.race.winner) state.race = null;
+  rotateAlgo(state);
+  note(state, { kind: 'transfer_direct', seat: to, wave: String(wave || ''), raceId: raceId || null, transferKind: kind, reason: 'no dynamo approver configured', at: iso(now) });
+}
+
+function proposeTransfer(state, { wave, from, to, kind, raceId, now }) {
+  const t = {
+    id: 'xfer:' + crypto.randomBytes(6).toString('hex'),
+    wave: String(wave || ''),
+    from: from || null,
+    to,
+    kind,
+    raceId: raceId || null,
+    proposedAt: iso(now),
+    status: 'pending_dynamo',
+  };
+  state.pendingTransfer = t;
+  return t;
 }
 
 /** Serving a lockout clears the streak and leaves the lowered score. */
@@ -121,21 +357,6 @@ export function pickNext(state, opts = {}) {
   return ranked.length ? ranked[0].seat : null;
 }
 
-/** A seat put on the table by onboarding (#189) that has never held the pulsar. */
-function seededOnly(row) {
-  return !!(row && row.seeded && row.lastHeldAt == null);
-}
-
-/**
- * Fallback pick when recovery has no responsible seat: the next eligible seat that was already on the table
- * before onboarding (or has held since). Onboarded seats that never held are reachable by pass, hammer, and
- * confer rotation, but recovery does not hand them a wave they own none of.
- */
-function pickFallback(state, opts = {}) {
-  const ranked = rankEligible(state, opts).filter((row) => !seededOnly(state.table[row.seat]));
-  return ranked.length ? ranked[0].seat : null;
-}
-
 function give(state, seat, wave, now) {
   if (!seat || !wave) {
     state.holder = null;
@@ -152,7 +373,7 @@ export function holderActive(state, currentWave) {
   return !!(state.holder && currentWave && state.holder.wave === currentWave);
 }
 
-export function viewPulsar(state, { now = Date.now(), currentWave = null } = {}) {
+export function viewPulsar(state, { now = Date.now(), currentWave = null, approver = null } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   const order = rankEligible(next, { now });
@@ -175,6 +396,9 @@ export function viewPulsar(state, { now = Date.now(), currentWave = null } = {})
     active: holderActive(next, currentWave),
     wave: currentWave,
     awaitingConfer: !!(next.holder && !holderActive(next, currentWave)),
+    race: viewRace(next.race, next.holder, currentWave, pendingOf(next)),
+    pendingTransfer: viewPending(pendingOf(next)),
+    ...(approver ? { approver } : {}),
     order,
     next: order.length ? order[0].seat : null,
     table: next.table,
@@ -185,34 +409,110 @@ export function viewPulsar(state, { now = Date.now(), currentWave = null } = {})
 }
 
 /**
- * Empty-pulsar recovery (#187): a confer recorded while the board had no wave leaves holder null
- * (picked null). When a wave exists later, nobody assigns a holder and the loop never restarts.
- * Assign the preferred seat (the responsible seat of the current wave) when it is not locked out,
- * else the next eligible seat on the table. No wave (clean IDLE) or an existing holder: unchanged.
+ * #208: Open a fresh riddle race for `currentWave` when the pulsar is unheld.
+ * Idempotent: if an open race already exists for `currentWave`, leaves it unchanged.
+ * Clean IDLE (no wave) or an existing holder: unchanged.
  */
-export function recoverPulsar(state, { now = Date.now(), currentWave = null, prefer = '' } = {}) {
+export function openRiddleRace(state, { now = Date.now(), currentWave = null, seed, riddle, generator } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
-  if (next.holder || !currentWave) return { changed: false, state: next, picked: null };
-  const want = String(prefer || '').trim().toLowerCase();
-  let picked = null;
-  if (want && /^[a-z0-9][a-z0-9-]{0,39}$/.test(want)) {
-    const row = next.table[want];
-    if (!row || !isLocked(row, now)) picked = want;
+  const expired = !next.holder && expireStalePending(next, currentWave, now);
+  if (next.holder || !currentWave) return { changed: !!expired, state: next, race: next.race || null };
+  // A transfer awaiting Dynamo's vote holds the board: no fresh Blastr Run until Dynamo decides.
+  if (pendingOf(next)) return { changed: !!expired, state: next, race: next.race || null };
+  const w = String(currentWave);
+  if (next.race && !next.race.winner && String(next.race.wave) === w) {
+    return { changed: !!expired, state: next, race: next.race };
   }
-  if (!picked) picked = pickFallback(next, { now });
-  if (!picked) return { changed: false, state: next, picked: null };
-  give(next, picked, currentWave, now);
-  note(next, { kind: 'recover', seat: picked, wave: String(currentWave), preferred: !!(want && picked === want), at: iso(now) });
-  return { changed: true, state: next, picked };
+  const race = makeRace(next, w, now, { seed, riddle, generator });
+  next.race = race;
+  note(next, { kind: 'race_open', id: race.id, wave: w, at: iso(now) });
+  return { changed: true, state: next, race };
 }
 
-export function passPulsar(state, { seat, wave, now = Date.now(), by = '' } = {}) {
+/**
+ * #208: Empty-pulsar recovery never auto-assigns by RACI R or score fallback.
+ * When a wave is open and nobody holds the pulsar, opens a riddle race instead.
+ */
+export function recoverPulsar(state, { now = Date.now(), currentWave = null, seed, riddle, generator } = {}) {
+  const out = openRiddleRace(state, { now, currentWave, seed, riddle, generator });
+  return { changed: out.changed, state: out.state, picked: null, race: out.race };
+}
+
+/**
+ * #208: Claim an open riddle race by submitting the correct answer.
+ * Enforces seat eligibility / lockouts and rejects wrong, late, or duplicate claims.
+ */
+export function claimPulsar(state, { seat, answer, raceId = '', now = Date.now(), currentWave = null, approver = true } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
+  expireStalePending(next, currentWave, now);
+  const id = String(seat || '').trim().toLowerCase();
+  if (!id || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(id)) {
+    return { ok: false, status: 400, error: 'seat required', state: next };
+  }
+  if (!normalizeAnswer(answer)) {
+    return { ok: false, status: 400, error: 'answer required', state: next };
+  }
+  if (next.holder) {
+    return { ok: false, status: 409, error: 'pulsar is held', state: next };
+  }
+  if (pendingOf(next)) {
+    return { ok: false, status: 409, error: 'transfer awaiting dynamo approval', state: next };
+  }
+  if (!next.race) {
+    return { ok: false, status: 409, error: 'no open riddle race', state: next };
+  }
+  if (next.race.winner) {
+    return { ok: false, status: 409, error: 'race already won', state: next };
+  }
+  if (currentWave && String(next.race.wave) !== String(currentWave)) {
+    return { ok: false, status: 409, error: 'race wave mismatch', state: next };
+  }
+  const wantRaceId = String(raceId || '').trim();
+  if (wantRaceId && wantRaceId !== next.race.id) {
+    return { ok: false, status: 409, error: 'race id mismatch', state: next };
+  }
+  // Critic Strict (review 6530378910) #2: only seats already on the pulsar table may claim.
+  const existingRow = next.table[id];
+  if (!existingRow) {
+    return { ok: false, status: 403, error: 'seat is not on the pulsar table', state: next };
+  }
+  if (isLocked(existingRow, now)) {
+    return { ok: false, status: 409, error: 'seat is locked out', state: next };
+  }
+  // Critic Strict #3: cap wrong answers per seat per race (brute-force guard).
+  const misses = next.race.misses && typeof next.race.misses === 'object' ? next.race.misses : {};
+  next.race.misses = misses;
+  if ((Number(misses[id]) || 0) >= RACE_MISS_CAP) {
+    return { ok: false, status: 429, error: 'too many wrong answers for this race', state: next };
+  }
+  if (!answersMatch(next.race, answer)) {
+    misses[id] = (Number(misses[id]) || 0) + 1;
+    return { ok: false, status: 400, error: 'wrong answer', state: next, misses: misses[id] };
+  }
+  // Blaze 2026-12-28: a correct solve does not flip the holder. It proposes a transfer that Dynamo must approve.
+  next.race.winner = id;
+  next.race.wonAt = iso(now);
+  if (!approver) {
+    const raceWave = next.race.wave, rid = next.race.id;
+    note(next, { kind: 'claim', seat: id, wave: raceWave, raceId: rid, pending: null, at: iso(now) });
+    directTransfer(next, { wave: raceWave, to: id, kind: 'race', raceId: rid, now });
+    return { ok: true, status: 200, state: next, pendingTransfer: null, direct: true };
+  }
+  const t = proposeTransfer(next, { wave: next.race.wave, from: null, to: id, kind: 'race', raceId: next.race.id, now });
+  note(next, { kind: 'claim', seat: id, wave: next.race.wave, raceId: next.race.id, transferId: t.id, pending: 'dynamo', at: iso(now) });
+  return { ok: true, status: 200, state: next, pendingTransfer: viewPending(t) };
+}
+
+export function passPulsar(state, { seat, wave, now = Date.now(), by = '', approver = true } = {}) {
+  const next = clone(state);
+  settleLockouts(next, now);
+  expireStalePending(next, wave, now);
   const id = String(seat || '').trim().toLowerCase();
   if (!id || /\s/.test(id) || id.length > 40) return { ok: false, status: 400, error: 'seat required', state: next };
   if (next.holder) return { ok: false, status: 409, error: 'pulsar is held', state: next };
+  if (pendingOf(next)) return { ok: false, status: 409, error: 'transfer awaiting dynamo approval', state: next };
   if (!wave) return { ok: false, status: 409, error: 'board has no wave', state: next };
   const existed = !!next.table[id];
   const row = rowOf(next, id);
@@ -222,12 +522,18 @@ export function passPulsar(state, { seat, wave, now = Date.now(), by = '' } = {}
     row.lastHeldAt = null;
   }
   if (isLocked(row, now)) return { ok: false, status: 409, error: 'seat is locked out', state: next };
-  give(next, id, wave, now);
-  note(next, { kind: 'pass', seat: id, wave, by: by || null, at: iso(now), onboarded: !existed });
-  return { ok: true, status: 200, state: next };
+  if (!approver) {
+    note(next, { kind: 'pass', seat: id, wave, by: by || null, at: iso(now), onboarded: !existed, pending: null });
+    directTransfer(next, { wave, to: id, kind: 'pass', raceId: null, now });
+    return { ok: true, status: 200, state: next, pendingTransfer: null, direct: true };
+  }
+  // Blaze 2026-12-28: every Pulsar pass is an external Dynamo vote. The holder flips only on Dynamo approval.
+  const t = proposeTransfer(next, { wave, from: null, to: id, kind: 'pass', raceId: next.race && !next.race.winner ? next.race.id : null, now });
+  note(next, { kind: 'pass', seat: id, wave, by: by || null, at: iso(now), onboarded: !existed, transferId: t.id, pending: 'dynamo' });
+  return { ok: true, status: 200, state: next, pendingTransfer: viewPending(t) };
 }
 
-export function conferPulsar(state, { verdict, now = Date.now(), currentWave = null, by = '' } = {}) {
+export function conferPulsar(state, { verdict, now = Date.now(), currentWave = null, by = '', seed, riddle, generator } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   if (!next.holder) return { ok: false, status: 409, error: 'nobody holds the pulsar', state: next };
@@ -255,9 +561,14 @@ export function conferPulsar(state, { verdict, now = Date.now(), currentWave = n
   }
   next.holder = null;
   next.lastConfer = { seat, verdict: v, wave: heldWave, at: iso(now), hammerUsed: false, picked: null };
-  const picked = currentWave ? pickNext(next, { now }) : null;
-  if (picked) give(next, picked, currentWave, now);
-  next.lastConfer.picked = picked;
+  // #208: Never auto-assign by score on confer. Open a fresh riddle race if a wave is open.
+  let race = null;
+  if (currentWave) {
+    race = makeRace(next, String(currentWave), now, { seed, riddle, generator });
+    next.race = race;
+  } else {
+    next.race = null;
+  }
   note(next, {
     kind: 'confer',
     verdict: v,
@@ -265,11 +576,54 @@ export function conferPulsar(state, { verdict, now = Date.now(), currentWave = n
     wave: heldWave,
     score: row.score,
     failStreak: row.failStreak,
-    picked,
+    picked: null,
+    raceId: race ? race.id : null,
     by: by || null,
     at: iso(now),
   });
+  if (race) note(next, { kind: 'race_open', id: race.id, wave: race.wave, at: iso(now) });
   return { ok: true, status: 200, state: next };
+}
+
+/**
+ * Blaze 2026-12-28: Dynamo's external vote decides every pending Pulsar transfer (Blastr Run win or pass).
+ * approve true: holder = pending.to, pending cleared, hidden algorithm rotated for the next Blastr Run.
+ * approve false: holder unchanged, veto recorded; a rejected race win rotates the algorithm and opens a fresh Blastr Run.
+ */
+export function approvePulsarTransfer(state, { approve, transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', seed, riddle, generator } = {}) {
+  const next = clone(state);
+  settleLockouts(next, now);
+  if (typeof approve !== 'boolean') return { ok: false, status: 400, error: 'approve must be true or false', state: next };
+  const stale = expireStalePending(next, currentWave, now);
+  if (stale) return { ok: false, status: 409, error: 'transfer expired: its wave closed', state: next, expired: viewPending(stale) };
+  const pending = pendingOf(next);
+  if (!pending) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval', state: next };
+  const want = String(transferId || '').trim();
+  if (want && want !== pending.id) return { ok: false, status: 409, error: 'transfer id mismatch', state: next };
+  const why = String(reason || '').trim().slice(0, 200) || null;
+  const kind = pending.kind === 'pass' ? 'pass' : 'race';
+  const base = { transferId: pending.id, kind, seat: pending.to, from: pending.from || null, wave: pending.wave, raceId: pending.raceId || null, by: by || 'dynamo', reason: why, at: iso(now) };
+  next.pendingTransfer = null;
+  if (approve) {
+    give(next, pending.to, pending.wave, now);
+    if (kind === 'pass' && next.race && !next.race.winner) next.race = null;
+    rotateAlgo(next);
+    note(next, { ...base, kind: 'dynamo_approve' });
+    return { ok: true, status: 200, state: next, approved: true, transfer: viewPending(pending) };
+  }
+  note(next, { ...base, kind: 'dynamo_veto' });
+  let race = null;
+  if (kind === 'race') {
+    rotateAlgo(next);
+    next.race = null;
+    const w = currentWave ? String(currentWave) : pending.wave;
+    if (w && !next.holder) {
+      race = makeRace(next, w, now, { seed, riddle, generator });
+      next.race = race;
+      note(next, { kind: 'race_open', id: race.id, wave: w, at: iso(now) });
+    }
+  }
+  return { ok: true, status: 200, state: next, approved: false, transfer: viewPending(pending), race };
 }
 
 export function hammerPulsar(state, { action, seat, now = Date.now(), currentWave = null, by = '' } = {}) {
@@ -290,6 +644,7 @@ export function hammerPulsar(state, { action, seat, now = Date.now(), currentWav
   if (act === 'admit') {
     if (!currentWave) return { ok: false, status: 409, error: 'board has no wave', state: next };
     give(next, id, currentWave, now);
+    if (next.race && !next.race.winner) next.race = null;
     if (isLocked(row, now)) row.hammerUsedInLockout = true;
   } else {
     const ranked = rankEligible(next, { now, exclude: [id] });
@@ -301,6 +656,10 @@ export function hammerPulsar(state, { action, seat, now = Date.now(), currentWav
     if (isLocked(row, now)) row.hammerUsedInLockout = true;
   }
   next.lastConfer.hammerUsed = true;
+  if (pendingOf(next)) {
+    note(next, { kind: 'transfer_cleared', transferId: next.pendingTransfer.id, by: by || null, reason: 'hammer', at: iso(now) });
+    next.pendingTransfer = null;
+  }
   note(next, {
     kind: 'hammer',
     action: act,
@@ -335,37 +694,13 @@ export function onboardPulsarSeats(state, seats = PULSAR_WORKING_SEATS) {
 }
 
 /**
- * #189: a hold that recovery gave to a fallback seat (preferred: false, the seat owns none of the wave's cards)
- * moves to the wave's responsible seat once that seat is known, on the same wave or on the wave that replaced it.
- * A hold taken by pass, confer, hammer, or a preferred recovery is left alone. A locked responsible seat is not given it.
+ * #208: Fallback rerouting by RACI R seat is removed. Every Pulsar transfer is a riddle race.
+ * Kept exported as a safe no-op for caller compatibility.
  */
-export function routeFallbackHold(state, { now = Date.now(), currentWave = null, prefer = '', owners = null } = {}) {
+export function routeFallbackHold(state, { now = Date.now() } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
-  const want = String(prefer || '').trim().toLowerCase();
-  if (!next.holder || !currentWave || !want || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(want)) return { changed: false, state: next };
-  if (next.holder.seat === want) return { changed: false, state: next };
-  let fallback = false;
-  for (let i = next.history.length - 1; i >= 0; i--) {
-    const h = next.history[i];
-    if (!h || typeof h !== 'object') continue;
-    if (h.kind === 'onboard') continue;
-    if (h.kind === 'recover' && h.seat === next.holder.seat && String(h.wave) === String(next.holder.wave)) fallback = h.preferred === false;
-    // #198: a confer pick by score that owns none of the wave's cards (owners = the cards' R seats) is routed too.
-    else if (h.kind === 'confer' && h.picked === next.holder.seat && Array.isArray(owners) && owners.length) {
-      fallback = !owners.map((s) => String(s || '').trim().toLowerCase()).includes(next.holder.seat);
-    }
-    else if (h.kind === 'route' && h.seat === next.holder.seat && String(h.wave) === String(next.holder.wave)) fallback = false;
-    break;
-  }
-  if (!fallback) return { changed: false, state: next };
-  const row = next.table[want];
-  if (row && isLocked(row, now)) return { changed: false, state: next };
-  const from = next.holder.seat;
-  const heldWave = next.holder.wave;
-  give(next, want, currentWave, now);
-  note(next, { kind: 'route', seat: want, from, wave: String(currentWave), heldWave: String(heldWave), at: iso(now) });
-  return { changed: true, state: next, picked: want };
+  return { changed: false, state: next, picked: null };
 }
 
 export function normalizePulsar(raw) {
@@ -395,5 +730,45 @@ export function normalizePulsar(raw) {
   }
   if (Array.isArray(raw.history)) base.history = raw.history.slice(-HISTORY_CAP);
   if (raw.lastConfer && typeof raw.lastConfer === 'object') base.lastConfer = raw.lastConfer;
+  if (raw.race && typeof raw.race === 'object' && raw.race.id && raw.race.wave && raw.race.answerHash) {
+    base.race = {
+      id: String(raw.race.id),
+      wave: String(raw.race.wave),
+      openedAt: raw.race.openedAt || null,
+      prompt: String(raw.race.prompt || ''),
+      answerHash: String(raw.race.answerHash),
+      winner: raw.race.winner ? String(raw.race.winner) : null,
+      wonAt: raw.race.wonAt || null,
+    };
+    if (raw.race.salt) base.race.salt = String(raw.race.salt);
+    if (Number.isInteger(raw.race.algoIndex)) base.race.algoIndex = raw.race.algoIndex;
+    if (raw.race.misses && typeof raw.race.misses === 'object' && !Array.isArray(raw.race.misses)) {
+      const misses = {};
+      for (const [seat, n] of Object.entries(raw.race.misses)) {
+        if (Number.isInteger(n) && n > 0) misses[seat] = n;
+      }
+      base.race.misses = misses;
+    }
+  }
+  const pt = raw.pendingTransfer;
+  if (pt && typeof pt === 'object' && pt.id && pt.to && pt.status === 'pending_dynamo') {
+    base.pendingTransfer = {
+      id: String(pt.id),
+      wave: String(pt.wave || ''),
+      from: pt.from ? String(pt.from) : null,
+      to: String(pt.to),
+      kind: pt.kind === 'pass' ? 'pass' : 'race',
+      raceId: pt.raceId ? String(pt.raceId) : null,
+      proposedAt: pt.proposedAt || null,
+      status: 'pending_dynamo',
+    };
+  }
+  if (raw.algo && typeof raw.algo === 'object') {
+    base.algo = {
+      last: Number.isInteger(raw.algo.last) ? raw.algo.last : null,
+      next: Number.isInteger(raw.algo.next) ? raw.algo.next : null,
+      epoch: Number.isInteger(raw.algo.epoch) ? raw.algo.epoch : 0,
+    };
+  }
   return base;
 }
