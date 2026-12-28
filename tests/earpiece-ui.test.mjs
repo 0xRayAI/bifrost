@@ -196,3 +196,64 @@ test('a steady beat stream never hides between polls, and age uses the server cl
   assert.equal(L.earpieceServerNow('', 123), 123);
   assert.equal(L.earpieceServerNow('garbage', 123), 123);
 });
+
+test('earpieceStep advances bar and beat by elapsed time at bpm', async () => {
+  const live = fs.readFileSync(path.join(APP, 'public', 'live.js'), 'utf8');
+  const box = {};
+  new Function('globalThis', live)(box);
+  const L = box.LiveMesh;
+  assert.equal(typeof L.earpieceStep, 'function');
+  const updatedAt = '2026-12-28T12:00:00.000Z';
+  const at = Date.parse(updatedAt);
+  const state = {
+    playing: true, updatedAt, bpm: 120, meter: '4/4', bar: 3, beat: 2,
+    syncopation: { accents: [0.1, 0.2, 0.9, 0.4], offbeatRatio: 0.3, phase: 0 },
+  };
+  const start = L.earpieceStep(state, at);
+  assert.equal(start.active, true);
+  assert.equal(start.beatMs, 500);
+  assert.equal(start.bar, 3);
+  assert.equal(start.beat, 2);
+  assert.equal(start.activeAccent, 1);
+
+  const one = L.earpieceStep(state, at + 500);
+  assert.equal(one.bar, 3);
+  assert.equal(one.beat, 3);
+  assert.equal(one.activeAccent, 2);
+
+  const wrap = L.earpieceStep(state, at + 1500);
+  assert.equal(wrap.bar, 4);
+  assert.equal(wrap.beat, 1);
+  assert.equal(wrap.activeAccent, 0);
+
+  const phased = L.earpieceStep({ ...state, positionMs: 250 }, at + 250);
+  assert.equal(phased.beat, 3);
+  assert.ok(phased.phase < 0.05);
+
+  assert.equal(L.earpieceStep({ ...state, playing: false }, at + 100).active, false);
+  assert.equal(L.earpieceStep({ ...state, playing: false }, at + 100).reason, 'stopped');
+  const stale = L.earpieceStep(state, at + L.EARPIECE_FRESH_MS + 1);
+  assert.equal(stale.active, false);
+  assert.equal(stale.reason, 'stale');
+
+  const slow = L.earpieceStep({ ...state, bpm: 20 }, at);
+  assert.equal(slow.beatMs, 3000);
+  const fast = L.earpieceStep({ ...state, bpm: 300 }, at);
+  assert.equal(fast.beatMs, 200);
+});
+
+test('beat pulse uses CSS beat duration, stops when hidden, and does not spin on animation frames', () => {
+  const html = fs.readFileSync(path.join(APP, 'public', 'index.html'), 'utf8');
+  const live = fs.readFileSync(path.join(APP, 'public', 'live.js'), 'utf8');
+  assert.match(live, /earpieceStep/);
+  assert.match(html, /--earpiece-beat-ms/);
+  assert.match(html, /earpiece-breathe/);
+  assert.match(html, /visibilitychange/);
+  assert.match(html, /prefers-reduced-motion/);
+  assert.match(html, /EARPIECE_PLAY_POLL_MS/);
+  const scriptAt = html.indexOf("getElementById('earpiece')");
+  const chunk = html.slice(scriptAt, scriptAt + 7000);
+  assert.equal(chunk.includes('requestAnimationFrame'), false);
+  assert.equal(chunk.includes('innerHTML'), false);
+});
+

@@ -590,7 +590,74 @@
       href: href,
       title: href ? title : '',
       beatMs: beatMs,
-      remainMs: Math.max(0, EARPIECE_FRESH_MS - Math.max(0, age))
+      remainMs: Math.max(0, EARPIECE_FRESH_MS - Math.max(0, age)),
+      positionMs: state.positionMs,
+      updatedAt: state.updatedAt || (payload && payload.updatedAt) || null,
+      playing: true
+    };
+  }
+
+
+  /* Beat-by-beat cursor between GET /clock polls. Pure: no DOM, no timers. */
+  var EARPIECE_PLAY_POLL_MS = 5000;
+  function earpieceStep(state, nowMs) {
+    var idle = { active: false, reason: 'stopped' };
+    if (!state || state.playing !== true) return idle;
+    var at = Date.parse(state.updatedAt || '');
+    if (!isFinite(at)) return idle;
+    var age = nowMs - at;
+    if (age > EARPIECE_FRESH_MS || age < -EARPIECE_FRESH_MS) return { active: false, reason: 'stale' };
+    if (age < 0) age = 0;
+    var bpm = Number(state.bpm);
+    if (!isFinite(bpm)) bpm = 120;
+    if (bpm < 20) bpm = 20;
+    if (bpm > 300) bpm = 300;
+    var beatMs = 60000 / bpm;
+    var meter = typeof state.meter === 'string' ? state.meter : '4/4';
+    var num = parseInt(String(meter).split('/')[0], 10);
+    if (!isFinite(num) || num < 1) num = 4;
+    if (num > 32) num = 32;
+    var bar = Number.isInteger(state.bar) && state.bar >= 1 ? state.bar : 1;
+    var beat = Number.isInteger(state.beat) && state.beat >= 1 ? state.beat : 1;
+    if (beat > num) beat = num;
+    var pos = Number(state.positionMs);
+    var offset = (isFinite(pos) && pos >= 0) ? (pos % beatMs) : 0;
+    var progressed = offset + age;
+    var beatsAdvanced = Math.floor(progressed / beatMs);
+    var phase = (progressed - beatsAdvanced * beatMs) / beatMs;
+    if (phase < 0) phase = 0;
+    if (phase >= 1) phase = 0;
+    var abs = (beat - 1) + beatsAdvanced;
+    var newBeat = (abs % num) + 1;
+    var newBar = bar + Math.floor(abs / num);
+    var accents = [];
+    var src = state.syncopation && Array.isArray(state.syncopation.accents) ? state.syncopation.accents : [];
+    for (var i = 0; i < src.length && accents.length < 16; i++) accents.push(src[i]);
+    var n = accents.length;
+    var activeAccent = -1;
+    var stepMs = beatMs;
+    if (n > 0) {
+      var inBar = ((newBeat - 1) + phase) / num;
+      activeAccent = Math.floor(inBar * n);
+      if (activeAccent < 0) activeAccent = 0;
+      if (activeAccent >= n) activeAccent = n - 1;
+      stepMs = (beatMs * num) / n;
+    }
+    var into = progressed % stepMs;
+    var nextStepMs = stepMs - into;
+    if (!(nextStepMs > 1)) nextStepMs = stepMs;
+    return {
+      active: true,
+      bpm: bpm,
+      beatMs: beatMs,
+      beatsPerBar: num,
+      bar: newBar,
+      beat: newBeat,
+      phase: phase,
+      activeAccent: activeAccent,
+      accentCount: n,
+      nextStepMs: nextStepMs,
+      remainMs: Math.max(0, EARPIECE_FRESH_MS - age)
     };
   }
 
@@ -609,6 +676,6 @@
     activityDetail: activityDetail,
     GLYPH: GLYPH, MARK_PATH: MARK_PATH, activeSeats: activeSeats, recentItems: recentItems, BOT_IMAGES: BOT_IMAGES, BLACKOUT_UNTIL: BLACKOUT_UNTIL,
     countdown: countdown, blackoutLine: blackoutLine, clockLine: clockLine, fleetLine: fleetLine, wireGlow: wireGlow,
-    earpieceView: earpieceView, earpieceHref: earpieceHref, earpieceServerNow: earpieceServerNow, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS
+    earpieceView: earpieceView, earpieceHref: earpieceHref, earpieceServerNow: earpieceServerNow, earpieceStep: earpieceStep, EARPIECE_FRESH_MS: EARPIECE_FRESH_MS, EARPIECE_POLL_MS: EARPIECE_POLL_MS, EARPIECE_PLAY_POLL_MS: EARPIECE_PLAY_POLL_MS
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
