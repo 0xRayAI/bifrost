@@ -255,24 +255,31 @@ async function bootPage({ audio = null, playing = true } = {}) {
 
   class Element {
     constructor(tag) {
-      this.tag = tag; this.children = []; this.className = ''; this.hidden = false; this.attrs = {}; this.listeners = {};
+      this.tag = tag; this.kids = []; this.className = ''; this.hidden = false; this.attrs = {}; this.listeners = {};
       this.parentNode = null;
       this.style = { setProperty() {}, removeProperty() {} };
     }
-    get firstChild() { return this.children[0] || null; }
+    // Like a browser HTMLCollection: index + length + item(), iterable, and no Array methods (no indexOf/find).
+    get children() {
+      const kids = this.kids.slice();
+      const c = { length: kids.length, item: i => kids[i] || null, [Symbol.iterator]: () => kids[Symbol.iterator]() };
+      kids.forEach((k, i) => { c[i] = k; });
+      return c;
+    }
+    get firstChild() { return this.kids[0] || null; }
     appendChild(child) {
       if (child.parentNode) child.parentNode.removeChild(child);
-      this.children.push(child); child.parentNode = this; return child;
+      this.kids.push(child); child.parentNode = this; return child;
     }
     insertBefore(child, ref) {
       if (child.parentNode) child.parentNode.removeChild(child);
-      const i = this.children.indexOf(ref);
-      if (i < 0) this.children.push(child); else this.children.splice(i, 0, child);
+      const i = this.kids.indexOf(ref);
+      if (i < 0) this.kids.push(child); else this.kids.splice(i, 0, child);
       child.parentNode = this; return child;
     }
     removeChild(child) {
-      const i = this.children.indexOf(child);
-      if (i >= 0) this.children.splice(i, 1);
+      const i = this.kids.indexOf(child);
+      if (i >= 0) this.kids.splice(i, 1);
       child.parentNode = null; return child;
     }
     setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -323,7 +330,7 @@ async function bootPage({ audio = null, playing = true } = {}) {
   await settle();
   h.box = box;
   h.oscs = oscs;
-  h.button = () => box.children.find(el => el.tag === 'button' && el.className === 'earpiece-audio');
+  h.button = () => [...box.children].find(el => el.tag === 'button' && el.className === 'earpiece-audio');
   h.click = async () => {
     const btn = h.button();
     assert.ok(btn, 'audio button rendered');
@@ -354,14 +361,14 @@ test('#earpiece renders one paused play toggle that survives polls and plays emb
   assert.equal(h.box.hidden, false);
   const btn = h.button();
   assert.ok(btn, 'play/mute button rendered');
-  assert.equal(h.box.children.filter(el => el.tag === 'button').length, 1, 'exactly one toggle');
+  assert.equal([...h.box.children].filter(el => el.tag === 'button').length, 1, 'exactly one toggle');
   assert.equal(btn.getAttribute('aria-pressed'), 'false', 'starts paused/muted');
   assert.match(btn.getAttribute('aria-label'), /^Play/);
   assert.equal(btn.textContent, '\u25b6');
   assert.equal(h.audioEl, undefined, 'no audio element before a click');
-  const link = h.box.children.find(el => el.tag === 'a');
+  const link = [...h.box.children].find(el => el.tag === 'a');
   assert.ok(link && link.href === 'https://youtu.be/mh4AQkw4Jjc', 'YouTube stays a plain credit link');
-  assert.equal(h.box.children.some(el => el.tag === 'iframe'), false);
+  assert.equal([...h.box.children].some(el => el.tag === 'iframe'), false);
 
   await h.repoll();
   assert.equal(h.button(), btn, 'poll re-render keeps the same button node');
@@ -378,6 +385,32 @@ test('#earpiece renders one paused play toggle that survives polls and plays emb
   await h.click();
   assert.equal(btn.getAttribute('aria-pressed'), 'false');
   assert.equal(h.audioEl.paused, true);
+});
+
+test('HTMLCollection children: bars + link stay and playback survives later polls and ticks (bifrost#238 review 6533821219)', async () => {
+  const h = await bootPage({ audio: META('a') });
+  assert.equal(typeof h.box.children.indexOf, 'undefined', 'fake children is a collection, not an Array');
+  assert.equal(h.box.hidden, false, 'first render with an https href does not throw');
+  const order = () => [...h.box.children].map(el => el.tag === 'span' ? el.className.split(' ')[0] : el.tag);
+  assert.ok(order().includes('earpiece-bars'), 'bars rendered');
+  assert.ok([...h.box.children].some(el => el.tag === 'a'), 'link rendered');
+  await h.click();
+  assert.equal(h.audioEl.paused, false);
+  for (let i = 0; i < 3; i++) {
+    await h.repoll();
+    h.tick(125);
+    assert.equal(h.box.hidden, false, 'poll ' + (i + 1) + ' keeps the strip');
+    assert.equal(h.audioEl.paused, false, 'poll ' + (i + 1) + ' keeps playback');
+    assert.equal(h.button().getAttribute('aria-pressed'), 'true');
+  }
+  const o = order();
+  assert.ok(o.indexOf('earpiece-bars') < o.indexOf('a') && o.indexOf('a') < o.indexOf('button'), 'order bars, link, button: ' + o.join(','));
+  h.payload = { ...h.payload, state: { ...h.payload.state, syncopation: { accents: [1, 0.5, 0.2, 0.9] } } };
+  await h.repoll();
+  assert.equal(h.box.hidden, false, 'new accents re-render the bars without throwing');
+  assert.equal(h.audioEl.paused, false);
+  const o2 = order();
+  assert.ok(o2.indexOf('earpiece-bars') < o2.indexOf('a') && o2.indexOf('a') < o2.indexOf('button'), 'order kept after bars swap: ' + o2.join(','));
 });
 
 test('embedded audio swaps source on a new sha256 and pauses and rewinds when stopped', async () => {

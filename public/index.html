@@ -958,9 +958,12 @@ footer a { color: var(--foot); }
   }
   // Delegated on #earpiece so the handler survives re-renders and beat ticks.
   if (typeof box.addEventListener === 'function') box.addEventListener('click', onStripClick);
+  // box.children is a live HTMLCollection in a browser: it has no indexOf, so membership goes by parentNode
+  // and order by Array.prototype.indexOf.call (bifrost#238 review 6533821219).
+  function inBox(el) { return !!el && el.parentNode === box; }
+  function kidIndex(el) { return Array.prototype.indexOf.call(box.children, el); }
   function ensureButton() {
-    if (audioBtn && audioBtn.parentNode === box) return;
-    if (audioBtn && box.children.indexOf && box.children.indexOf(audioBtn) >= 0) return;
+    if (inBox(audioBtn)) return;
     audioBtn = document.createElement('button');
     audioBtn.type = 'button';
     audioBtn.className = 'earpiece-audio';
@@ -1001,8 +1004,8 @@ footer a { color: var(--foot); }
   }
   function syncBars(view) {
     var sig = view.accents.join(',') + '|' + (view.beatMs || 0);
-    if (barsEl && sig === barsSig && box.children.indexOf(barsEl) >= 0) return;
-    if (barsEl && box.children.indexOf(barsEl) >= 0) box.removeChild(barsEl);
+    if (barsEl && sig === barsSig && inBox(barsEl)) return;
+    if (inBox(barsEl)) box.removeChild(barsEl);
     barsEl = null;
     barsSig = sig;
     if (!view.accents.length) return;
@@ -1015,14 +1018,14 @@ footer a { color: var(--foot); }
       barsEl.appendChild(bar);
     }
     // Keep order label, meta, bars, link, button: insert before the link or the button when present.
-    var before = (linkEl && box.children.indexOf(linkEl) >= 0) ? linkEl : ((audioBtn && box.children.indexOf(audioBtn) >= 0) ? audioBtn : null);
+    var before = inBox(linkEl) ? linkEl : (inBox(audioBtn) ? audioBtn : null);
     if (before && typeof box.insertBefore === 'function') box.insertBefore(barsEl, before);
     else box.appendChild(barsEl);
   }
   function syncLink(view) {
     var ok = view.href && view.href.indexOf('https://') === 0 && L.earpieceHref(view.href);
     if (!ok) {
-      if (linkEl && box.children.indexOf(linkEl) >= 0) box.removeChild(linkEl);
+      if (inBox(linkEl)) box.removeChild(linkEl);
       linkEl = null;
       return;
     }
@@ -1033,10 +1036,10 @@ footer a { color: var(--foot); }
     }
     linkEl.href = view.href;
     linkEl.textContent = view.title || 'Now playing';
-    if (box.children.indexOf(linkEl) < 0) {
-      if (audioBtn && box.children.indexOf(audioBtn) >= 0 && typeof box.insertBefore === 'function') box.insertBefore(linkEl, audioBtn);
+    if (!inBox(linkEl)) {
+      if (inBox(audioBtn) && typeof box.insertBefore === 'function') box.insertBefore(linkEl, audioBtn);
       else box.appendChild(linkEl);
-    } else if (audioBtn && box.children.indexOf(audioBtn) < box.children.indexOf(linkEl)) {
+    } else if (inBox(audioBtn) && kidIndex(audioBtn) < kidIndex(linkEl)) {
       box.removeChild(audioBtn);
       box.appendChild(audioBtn);
     }
