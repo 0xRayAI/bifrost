@@ -608,7 +608,9 @@ export function gateLine(wake, state, now, cfg) {
   const turnAt = state.turnOpen.get(seat) || 0;
   const inTurn = !!(turnAt && now - turnAt < cfg.turnOpenMs);
   if (clock) {
-    if (inTurn) return { op: 'queue', until: turnAt + cfg.turnOpenMs, seat, line };
+    // Blastr Run cadence: a race reopened after a Dynamo veto wakes every seat now, even mid-turn; holding it
+    // until the turn ends left the fresh race unannounced.
+    if (inTurn && !(line && line.reopen === true)) return { op: 'queue', until: turnAt + cfg.turnOpenMs, seat, line };
     return { op: 'send', seat, line };
   }
   const woke = wokenItemKey(seat, line);

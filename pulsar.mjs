@@ -263,6 +263,8 @@ function viewPending(p) {
     proposedAt: p.proposedAt || null,
     revisions: Number.isInteger(p.revisions) && p.revisions > 0 ? p.revisions : 0,
     status: 'pending_dynamo',
+    // Blastr Run cadence: when the board asks the Dynamo MCP again after NEEDS_REVISION.
+    ...(typeof p.nextRetryAt === 'string' && p.nextRetryAt ? { nextRetryAt: p.nextRetryAt } : {}),
   };
 }
 
@@ -595,6 +597,65 @@ export function conferPulsar(state, { verdict, now = Date.now(), currentWave = n
  */
 export const DYNAMO_REVISION_LIMIT = 3;
 
+/**
+ * Blastr Run cadence: after a NEEDS_REVISION verdict that leaves the transfer pending, the board asks the
+ * external Dynamo MCP again this long after that verdict (2 minutes).
+ */
+export const DYNAMO_REVISION_RETRY_MS = 2 * 60 * 1000;
+
+/**
+ * When the board's next automatic Dynamo MCP ask for a pending transfer is due (epoch ms), or null when no
+ * automatic ask is scheduled: nothing pending, or no NEEDS_REVISION verdict yet (the first ask rides the claim
+ * or pass, and a failed first ask stays fail-closed until POST /pulsar/approve/retry). A transfer revised before
+ * nextRetryAt was stored is due DYNAMO_REVISION_RETRY_MS after its revisedAt.
+ */
+export function dynamoRetryDueAt(pending) {
+  if (!pending || typeof pending !== 'object' || pending.status !== 'pending_dynamo') return null;
+  if (!(Number.isInteger(pending.revisions) && pending.revisions > 0)) return null;
+  const stored = typeof pending.nextRetryAt === 'string' ? Date.parse(pending.nextRetryAt) : NaN;
+  if (Number.isFinite(stored)) return stored;
+  const revised = typeof pending.revisedAt === 'string' ? Date.parse(pending.revisedAt) : NaN;
+  return Number.isFinite(revised) ? revised + DYNAMO_REVISION_RETRY_MS : null;
+}
+
+/** True when a pending transfer has collected NEEDS_REVISION and its next automatic ask is due at now. */
+export function dynamoRetryDue(pending, now = Date.now()) {
+  const due = dynamoRetryDueAt(pending);
+  return due != null && now >= due;
+}
+
+/**
+ * Blastr Run cadence receipt: the board is about to ask the external Dynamo MCP about a pending transfer.
+ * trigger: initial (claim or pass), cadence (automatic retry), or manual (POST /pulsar/approve/retry).
+ */
+export function noteDynamoAsk(state, { transferId = '', trigger = 'initial', now = Date.now() } = {}) {
+  const next = clone(state);
+  const pending = pendingOf(next);
+  if (!pending || (transferId && String(transferId) !== pending.id)) return next;
+  const revisions = Number.isInteger(pending.revisions) && pending.revisions > 0 ? pending.revisions : 0;
+  const attempt = revisions + 1;
+  const how = trigger === 'cadence' ? 'automatic retry' : trigger === 'manual' ? 'manual retry' : 'first ask';
+  note(next, {
+    kind: 'dynamo_ask', transferId: pending.id, transferKind: pending.kind === 'pass' ? 'pass' : 'race', seat: pending.to,
+    wave: pending.wave, raceId: pending.raceId || null, trigger, attempt, revisions,
+    reason: ('ask ' + attempt + ' of ' + DYNAMO_REVISION_LIMIT + ' to the dynamo mcp (' + how + ')').slice(0, 200), at: iso(now),
+  });
+  return next;
+}
+
+/**
+ * Blastr Run cadence: a Dynamo MCP ask failed closed. When the transfer already waits on a scheduled retry,
+ * move the next automatic ask DYNAMO_REVISION_RETRY_MS out so a failing MCP is not asked on every tick.
+ */
+export function deferDynamoRetry(state, { transferId = '', now = Date.now(), retryMs = DYNAMO_REVISION_RETRY_MS } = {}) {
+  const next = clone(state);
+  const pending = pendingOf(next);
+  if (!pending || (transferId && String(transferId) !== pending.id)) return next;
+  if (!(Number.isInteger(pending.revisions) && pending.revisions > 0)) return next;
+  pending.nextRetryAt = iso(now + retryMs);
+  return next;
+}
+
 /** Compact Dynamo MCP governance proof stored on dynamo_approve / dynamo_veto / dynamo_revision receipts. Scalars only. */
 function compactGovernance(g) {
   if (!g || typeof g !== 'object' || Array.isArray(g)) return null;
@@ -655,7 +716,7 @@ export function approvePulsarTransfer(state, { approve, transferId = '', reason 
     if (w && !next.holder) {
       race = makeRace(next, w, now, { seed, riddle, generator });
       next.race = race;
-      note(next, { kind: 'race_open', id: race.id, wave: w, at: iso(now) });
+      note(next, { kind: 'race_open', id: race.id, wave: w, transferId: pending.id, reason: ('reopen after dynamo veto of ' + pending.id + (why ? ': ' + why : '')).slice(0, 200), at: iso(now) });
     }
   }
   return { ok: true, status: 200, state: next, approved: false, transfer: viewPending(pending), race };
@@ -688,11 +749,18 @@ export function revisePulsarTransfer(state, { transferId = '', reason = '', now 
   }
   pending.revisions = n;
   pending.revisedAt = iso(now);
+  pending.nextRetryAt = iso(now + DYNAMO_REVISION_RETRY_MS);
   const proof = compactGovernance(governance);
   note(next, {
     kind: 'dynamo_revision', transferId: pending.id, transferKind: pending.kind === 'pass' ? 'pass' : 'race', seat: pending.to,
     from: pending.from || null, wave: pending.wave, raceId: pending.raceId || null, by: by || 'dynamo', reason: why.slice(0, 200) || null,
-    revisions: n, limit: cap, at: iso(now), ...(proof ? { governance: proof } : {}),
+    revisions: n, limit: cap, nextRetryAt: pending.nextRetryAt, at: iso(now), ...(proof ? { governance: proof } : {}),
+  });
+  note(next, {
+    kind: 'dynamo_retry', transferId: pending.id, transferKind: pending.kind === 'pass' ? 'pass' : 'race', seat: pending.to,
+    wave: pending.wave, raceId: pending.raceId || null, revisions: n, limit: cap, nextRetryAt: pending.nextRetryAt,
+    reason: ('retry scheduled: ask ' + (n + 1) + ' of ' + cap + ' to the dynamo mcp at ' + pending.nextRetryAt + ' (2 minutes after NEEDS_REVISION ' + n + '/' + cap + ')').slice(0, 200),
+    at: iso(now),
   });
   return { ok: true, status: 200, state: next, pending: true, revisions: n, limit: cap, transfer: viewPending(pending) };
 }
@@ -835,6 +903,7 @@ export function normalizePulsar(raw) {
     };
     if (Number.isInteger(pt.revisions) && pt.revisions > 0) base.pendingTransfer.revisions = pt.revisions;
     if (typeof pt.revisedAt === 'string' && pt.revisedAt) base.pendingTransfer.revisedAt = pt.revisedAt;
+    if (typeof pt.nextRetryAt === 'string' && pt.nextRetryAt) base.pendingTransfer.nextRetryAt = pt.nextRetryAt;
   }
   if (raw.algo && typeof raw.algo === 'object') {
     base.algo = {
