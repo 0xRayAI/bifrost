@@ -292,8 +292,8 @@ test('3 consecutive REJECTs park the race as held: dynamo, with no reopen and no
 
 test('a NEEDS_REVISION that reaches the revision limit counts as one REJECT', async () => {
   await scenario(async ({ data, mcp, keys, post, get, clock }) => {
-    // NEEDS_REVISION below the limit is not a REJECT and resets the count, so a transfer killed by the revision
-    // limit starts the streak at 1. Two REJECTs after it reach 3 and hold: the limit kill counted as one.
+    // NEEDS_REVISION below the limit neither counts nor resets; the limit kill counts as one REJECT.
+    // Two REJECTs after it reach 3 and hold.
     mcp.state.mode = 'NEEDS_REVISION';
     const { claim } = await claimRace(get, post, keys.forge);
     assert.equal(claim.status, 200, JSON.stringify(claim.body));
@@ -327,36 +327,74 @@ test('DYNAMO_REJECT_HOLD_AFTER sets the threshold', async () => {
   }, { DYNAMO_REJECT_HOLD_AFTER: '1' });
 });
 
-test('a non-REJECT outcome resets the consecutive REJECT count', async () => {
+async function revisionLimitKill(data, mcp, keys, post, get, clock) {
+  mcp.state.mode = 'NEEDS_REVISION';
+  const { claim } = await claimRace(get, post, keys.forge);
+  assert.equal(claim.status, 200, JSON.stringify(claim.body));
+  const id = claim.body.pendingTransfer.id;
+  const initial = saved(data).rejectStreak ? saved(data).rejectStreak.count : 0;
+  assert.equal((await get()).rejectStreak, initial);
+  let due = Date.parse(saved(data).pendingTransfer.nextRetryAt);
+  clock.set(due);
+  await get();
+  await until(() => saved(data).pendingTransfer && saved(data).pendingTransfer.id === id && saved(data).pendingTransfer.revisions === 2, 'second NEEDS_REVISION');
+  assert.equal(saved(data).rejectStreak ? saved(data).rejectStreak.count : 0, initial, 'NEEDS_REVISION below the limit does not change the count');
+  due = Date.parse(saved(data).pendingTransfer.nextRetryAt);
+  clock.set(due);
+  await get();
+  return until(async () => {
+    const v = await get();
+    return !v.pendingTransfer && (v.held === 'dynamo' || (v.race && v.race.open)) ? v : null;
+  }, 'decision after the revision limit');
+}
+
+test('NEEDS_REVISION below the limit neither counts nor resets the consecutive REJECT count; an APPROVE resets it', async () => {
   await scenario(async ({ data, mcp, keys, post, get, clock }) => {
     mcp.state.mode = 'REJECT';
     await rejectClaim(get, post, keys.forge);
     const second = await rejectClaim(get, post, keys.voice);
     assert.equal(second.claim.body.rejectStreak, 2);
-    // NEEDS_REVISION (below the limit) is not a REJECT: the count resets.
     mcp.state.mode = 'NEEDS_REVISION';
     const { claim } = await claimRace(get, post, keys.forge);
     assert.equal(claim.status, 200, JSON.stringify(claim.body));
-    assert.equal((await get()).rejectStreak, 0, 'NEEDS_REVISION resets the count');
-    const id = claim.body.pendingTransfer.id;
-    // Let the revision limit kill it: that is REJECT number 1 of a new streak, so the race reopens.
-    let due = Date.parse(saved(data).pendingTransfer.nextRetryAt);
+    assert.equal((await get()).rejectStreak, 2, 'first NEEDS_REVISION neither counts nor resets');
+    assert.equal(saved(data).rejectStreak.count, 2);
+    const due = Date.parse(saved(data).pendingTransfer.nextRetryAt);
     clock.set(due);
     await get();
-    await until(() => saved(data).pendingTransfer && saved(data).pendingTransfer.id === id && saved(data).pendingTransfer.revisions === 2, 'second NEEDS_REVISION');
-    due = Date.parse(saved(data).pendingTransfer.nextRetryAt);
-    clock.set(due);
-    await get();
-    const reopened = await until(async () => { const v = await get(); return v.race && v.race.open && !v.pendingTransfer ? v : null; }, 'reopen after the revision limit');
-    assert.equal(reopened.held, null, 'not held: the count restarted');
-    assert.equal(reopened.rejectStreak, 1);
-    // Two more REJECTs reach 3 and hold.
+    await until(() => saved(data).pendingTransfer && saved(data).pendingTransfer.revisions === 2, 'second NEEDS_REVISION');
+    assert.equal((await get()).rejectStreak, 2, 'second NEEDS_REVISION neither counts nor resets');
+    mcp.state.mode = 'PASS';
+    const retry = await post('/pulsar/approve/retry', keys.forge, {});
+    assert.equal(retry.status, 200, JSON.stringify(retry.body));
+    assert.equal(retry.body.holder.seat, 'forge');
+    assert.equal(retry.body.rejectStreak, 0, 'APPROVE resets the count');
+    assert.equal(saved(data).rejectStreak, null);
+  });
+});
+
+test('REJECT, then a NEEDS_REVISION limit-kill, then REJECT holds the race at 3', async () => {
+  await scenario(async ({ data, mcp, keys, post, get, clock }) => {
     mcp.state.mode = 'REJECT';
-    await rejectClaim(get, post, keys.voice);
-    assert.equal((await get()).rejectStreak, 2);
-    await claimRace(get, post, keys.forge);
+    const first = await rejectClaim(get, post, keys.forge);
+    assert.equal(first.claim.body.rejectStreak, 1);
+    const killed = await revisionLimitKill(data, mcp, keys, post, get, clock);
+    assert.equal(killed.rejectStreak, 2, 'the revision-limit kill is the second REJECT');
+    assert.equal(killed.held, null);
+    mcp.state.mode = 'REJECT';
+    const third = await rejectClaim(get, post, keys.voice);
+    assert.equal(third.claim.body.held, 'dynamo');
     const v = await heldView(get);
     assert.equal(v.heldRejects, 3);
+    assert.ok(!v.race || v.race.open === false, 'no reopened race after the third');
+    const held = saved(data).history.filter((h) => h.kind === 'race_held');
+    assert.equal(held.length, 1);
+    assert.equal(held[0].rejects, 3);
+    const refused = await post('/pulsar/claim', keys.voice, { answer: '1' });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, 'race held: dynamo');
+    await sleep(300);
+    for (const seat of SEATS) assert.equal(raceLines(data, seat), 3, seat + ' race lines: first + 2 reopens');
   });
 });
 

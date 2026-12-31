@@ -709,10 +709,10 @@ export function noteDynamoError(state, { transferId = '', error = '', status = n
 
 /**
  * Dynamo reject-loop circuit breaker: consecutive Dynamo REJECT verdicts on Blastr Run wins in one wave.
- * A REJECT, or the NEEDS_REVISION verdict that reaches the revision limit, counts as one. Any other decided
- * outcome (PASS, or NEEDS_REVISION below the limit) resets the count. At the threshold (DYNAMO_REJECT_HOLD_AFTER,
- * default 3) the board stops reopening and parks the race as held: dynamo until an owner or the review seat
- * resumes it, or a Dynamo MCP probe answers PASS.
+ * A REJECT, or the NEEDS_REVISION verdict that reaches the revision limit, counts as one. NEEDS_REVISION below
+ * the limit neither counts nor resets the count. Only an APPROVE, a resume, or a hold expiry resets it.
+ * At the threshold (DYNAMO_REJECT_HOLD_AFTER, default 3) the board stops reopening and parks the race as
+ * held: dynamo until a Dynamo MCP probe answers PASS, the hold expires, or an owner or the review seat resumes it.
  */
 export const DYNAMO_REJECT_HOLD_AFTER = 3;
 export const DYNAMO_HOLD_PROBE_MS = 10 * 60 * 1000;
@@ -914,8 +914,7 @@ export function revisePulsarTransfer(state, { transferId = '', reason = '', now 
     });
     return { ...veto, pending: false, revisions: n, limit: cap };
   }
-  // Reject-loop breaker: NEEDS_REVISION below the limit is not a REJECT, so the consecutive count resets.
-  resetRejectStreak(next);
+  // Reject-loop breaker: NEEDS_REVISION below the limit neither counts nor resets the consecutive count.
   pending.revisions = n;
   pending.revisedAt = iso(now);
   pending.nextRetryAt = iso(now + DYNAMO_REVISION_RETRY_MS);
