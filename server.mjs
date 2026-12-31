@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
-import { approvePulsarTransfer, revisePulsarTransfer, DYNAMO_REVISION_LIMIT, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { approvePulsarTransfer, revisePulsarTransfer, DYNAMO_REVISION_LIMIT, noteDynamoAsk, deferDynamoRetry, dynamoRetryDue, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -1199,12 +1199,29 @@ function ackPulsarLines(seat, kind, keepId = '') {
     if (isPulsarLine(l, kind) && l.id !== keepId && !acked.has(l.id)) ackLines(seat, l.id);
   }
 }
-function postPulsarLine(seat, id, kind, title, reason) {
+// Blastr Run cadence: the wake queue wakes a seat once per line id, so a fresh race reopened in the same wave
+// (after a Dynamo veto) gets its own line id, pulsar:race:<wave>:<seat>:<race nonce>, and wakes every eligible
+// seat again. The first race announced to a seat in a wave keeps pulsar:race:<wave>:<seat>.
+function raceLineIdFor(seat, wave, race) {
+  const baseId = 'pulsar:race:' + wave + ':' + seat;
+  const lines = (seatInbox[seat] || []).filter(l => l && (l.id === baseId || String(l.id || '').startsWith(baseId + ':')));
+  if (!lines.length || !race || !race.id) return baseId;
+  for (const l of lines) {
+    const same = l.raceId ? l.raceId === race.id : String(l.reason || '').includes('(' + race.prompt + ')');
+    if (same) return l.id;
+  }
+  return baseId + ':' + String(race.id).split(':').pop();
+}
+
+function postPulsarLine(seat, id, kind, title, reason, race = null) {
   if (!seat || !seatInbox[seat] || findInboxLine(id)) return false;
   const line = {
     id, t_ct: ctStamp(Date.now()), seat, to: seat, type: 'pulsar', kind,
     repo: '', number: 0, title: title.slice(0, 120), url: '', reason: reason.slice(0, 300), ask: true,
   };
+  if (kind === 'race' && race && race.id) line.raceId = race.id;
+  // A reopened race in the same wave gets a suffixed id; mark it so the wake is not held behind an open turn.
+  if (kind === 'race' && race && race.id && String(id).startsWith('pulsar:race:') && String(id).split(':').length === 5) line.reopen = true;
   seatInbox[seat].push(line);
   saveSeatInbox(seat);
   noteWake(seat, line);
@@ -1291,18 +1308,22 @@ const dynamoMcpInFlight = new Set();
 
 // Decide the current pending transfer through the Dynamo MCP. Fail-closed: on any error the transfer stays
 // pending_dynamo, a dynamo_error receipt is recorded, and the caller answers 503. Never approves by itself.
-async function settleDynamoMcp(now, wave) {
+async function settleDynamoMcp(now, wave, trigger = 'initial') {
   const pending = pulsarState && pulsarState.pendingTransfer && pulsarState.pendingTransfer.status === 'pending_dynamo' ? pulsarState.pendingTransfer : null;
   if (!pending) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval' };
   if (dynamoMcpInFlight.has(pending.id)) return { ok: false, status: 409, error: 'dynamo mcp evaluation already in progress' };
   dynamoMcpInFlight.add(pending.id);
+  // Blastr Run cadence: receipt every ask to the Dynamo MCP with its time and trigger.
+  pulsarState = noteDynamoAsk(pulsarState, { transferId: pending.id, trigger, now: dynamoCadenceNow() });
+  try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
   let verdict;
   try { verdict = await evaluateDynamoGovernance(pending, pulsarState); }
   finally { dynamoMcpInFlight.delete(pending.id); }
   const current = pulsarState && pulsarState.pendingTransfer;
   if (!current || current.id !== pending.id) return { ok: false, status: 409, error: 'no transfer awaiting dynamo approval' };
   if (!verdict.ok) {
-    pulsarState = noteDynamoError(pulsarState, { transferId: pending.id, error: verdict.error, status: verdict.status, now: Date.now() });
+    pulsarState = noteDynamoError(pulsarState, { transferId: pending.id, error: verdict.error, status: verdict.status, now: dynamoCadenceNow() });
+    pulsarState = deferDynamoRetry(pulsarState, { transferId: pending.id, now: dynamoCadenceNow() });
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
     console.log('pulsar: dynamo mcp failed closed for ' + pending.id + ': ' + verdict.error);
     return { ok: false, status: 503, error: 'dynamo mcp governance unavailable; transfer stays pending', detail: verdict.error, transferId: pending.id };
@@ -1311,7 +1332,7 @@ async function settleDynamoMcp(now, wave) {
     // bifrost#230: retry-later, not a veto. The transfer stays pending_dynamo until a retry decides it, the
     // revision limit vetoes it, or its wave closes (transfer_expired).
     const rv = revisePulsarTransfer(pulsarState, {
-      transferId: pending.id, reason: verdict.reason, now: Date.now(), currentWave: currentBoardWave(),
+      transferId: pending.id, reason: verdict.reason, now: dynamoCadenceNow(), currentWave: currentBoardWave(),
       by: 'dynamo-mcp', governance: verdict.governance, limit: dynamoRevisionLimit(),
     });
     if (!rv.ok) {
@@ -1324,7 +1345,7 @@ async function settleDynamoMcp(now, wave) {
     return { ok: true, approved: false, pending: !!rv.pending };
   }
   const result = approvePulsarTransfer(pulsarState, {
-    approve: verdict.approve, transferId: pending.id, reason: verdict.reason, now: Date.now(), currentWave: currentBoardWave(),
+    approve: verdict.approve, transferId: pending.id, reason: verdict.reason, now: dynamoCadenceNow(), currentWave: currentBoardWave(),
     by: 'dynamo-mcp', governance: verdict.governance,
   });
   if (!result.ok) {
@@ -1337,6 +1358,40 @@ async function settleDynamoMcp(now, wave) {
   console.log('pulsar: dynamo mcp ' + verdict.recommendation + ' for ' + pending.id);
   return { ok: true, approved: verdict.approve };
 }
+
+// Blastr Run cadence clock. DYNAMO_CADENCE_CLOCK_FILE (tests only) names a file holding epoch ms, so a test can
+// move the cadence clock without sleeping. Unset in production: the wall clock.
+function dynamoCadenceNow() {
+  const file = String(process.env.DYNAMO_CADENCE_CLOCK_FILE || '').trim();
+  if (file) {
+    try {
+      const n = Number(String(fs.readFileSync(file, 'utf8')).trim());
+      if (Number.isFinite(n) && n > 0) return n;
+    } catch { /* fall back to the wall clock */ }
+  }
+  return Date.now();
+}
+
+// Blastr Run cadence: a pending transfer that collected NEEDS_REVISION is asked again by the board itself once
+// its nextRetryAt (2 minutes after that verdict) is due. Programmatic external Dynamo MCP call; no bot seat votes.
+let dynamoCadenceBusy = false;
+async function runDynamoCadence() {
+  if (dynamoCadenceBusy || !dynamoVotes()) return false;
+  const pending = pulsarState && pulsarState.pendingTransfer;
+  if (!dynamoRetryDue(pending, dynamoCadenceNow())) return false;
+  dynamoCadenceBusy = true;
+  try {
+    const settled = await settleDynamoMcp(dynamoCadenceNow(), currentBoardWave(), 'cadence');
+    try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    if (settled && settled.ok) console.log('pulsar: dynamo cadence retry decided ' + pending.id);
+    return true;
+  } catch (e) {
+    console.log('pulsar: dynamo cadence retry failed ' + ((e && e.message) || 'error'));
+    return false;
+  } finally { dynamoCadenceBusy = false; }
+}
+const DYNAMO_CADENCE_TICK_MS = 5000;
+setInterval(() => { void runDynamoCadence(); }, DYNAMO_CADENCE_TICK_MS).unref();
 
 function syncPulsarBridge(now = Date.now()) {
   const detail = currentBoardWaveDetail();
@@ -1409,11 +1464,12 @@ function syncPulsarBridge(now = Date.now()) {
   for (const seat of SEAT_IDS) {
     const row = raceOpen && pulsarState.table ? pulsarState.table[seat] : null;
     const eligible = !!row && !isPulsarLocked(row, now) && !!seatInbox[seat];
-    const id = eligible ? 'pulsar:race:' + raceWave + ':' + seat : '';
+    const id = eligible ? raceLineIdFor(seat, raceWave, view.race) : '';
     ackPulsarLines(seat, 'race', id);
     if (id) {
       postPulsarLine(seat, id, 'race', 'pulsar Blastr Run ' + raceWave,
-        'wave ' + raceWave + ' pulsar is open for a Blastr Run: solve the clue (' + view.race.prompt + ') and POST /pulsar {"action":"claim","answer":"..."}');
+        'wave ' + raceWave + ' pulsar is open for a Blastr Run: solve the clue (' + view.race.prompt + ') and POST /pulsar {"action":"claim","answer":"..."}',
+        { id: view.race.id, prompt: view.race.prompt });
     }
   }
 }
@@ -5859,6 +5915,7 @@ async function handle(req, res) {
     }
     settleLockouts(pulsarState, Date.now());
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    if (dynamoRetryDue(pulsarState && pulsarState.pendingTransfer, dynamoCadenceNow())) await runDynamoCadence();
     const detail = currentBoardWaveDetail();
     return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave, approver: pulsarApprover() }), cards: detail.cards });
   }
@@ -5905,7 +5962,7 @@ async function handle(req, res) {
     const now = Date.now();
     const wave = currentBoardWave();
     if (!dynamoVotes()) return json(req, res, 409, { error: 'dynamo mcp governance is not enabled' });
-    const settled = await settleDynamoMcp(now, wave);
+    const settled = await settleDynamoMcp(now, wave, 'manual');
     try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
     if (!settled.ok) return json(req, res, settled.status, { error: settled.error, ...(settled.detail ? { detail: settled.detail } : {}), pendingTransfer: pulsarState.pendingTransfer || null, retry: 'POST /pulsar/approve/retry' });
     return json(req, res, 200, viewPulsar(pulsarState, { now: Date.now(), currentWave: wave, approver: pulsarApprover() }));
