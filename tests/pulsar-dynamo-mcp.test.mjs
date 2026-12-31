@@ -217,7 +217,9 @@ test('acceptance 1: mock evaluate_governance PASS approves automatically with by
     assert.equal(pass.body.pendingTransfer, null);
     assert.equal(mcp.state.calls.length, 1);
     assertGovernanceRequest(mcp.state.calls[0]);
-    assert.match(mcp.state.calls[0].body.params.proposalText, /^Pulsar transfer xfer:[0-9a-f]+ \(pass\) for wave W16: crown seat voice/);
+    // Payload fix: the random transfer id is no longer in the text; proposalId still carries it.
+    assert.match(mcp.state.calls[0].body.params.proposalText, /^Pulsar transfer \(pass\) for wave W16: crown seat voice/);
+    assert.match(mcp.state.calls[0].body.params.proposalId, /^xfer:[0-9a-f]+$/);
     const disk = saved(data);
     const receipt = disk.history.find((h) => h.kind === 'dynamo_approve');
     assert.ok(receipt, 'dynamo_approve receipt');

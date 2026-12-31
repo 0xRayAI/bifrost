@@ -20,7 +20,7 @@ import { parseAllowlist, mergeCards, sourceCardsFrom, projectAllowed, validateIt
 import { checkRoutesFromDir, readRoutingMap, createLoginResolver, auditLogins, routingConflictsFromDir } from './routes.mjs';
 import { fingerprint, tripwire, createClock, wakeTitle, mutedSeats, selectStallSeats, stallMove, isClockNudge, unackedWorkCount, planStallWakes, loadStallFired, dumpStallFired, applyLineNudge, clearStallFired, keepClosedStall } from './governor.mjs';
 import { deliveryNote, waveProgressAt, acceptWaveCards, applyBrief, attachPacketCards, burnQuiet, faceFromGithubIssue, handoffLabel, isPacketBorn, isPlanCard, liveWorkCount, nextWave, packetCardFace, postedCards, restoreHandoffFace, retainSeedCards, resolveWaveSeed, scheduleWaves, waveSeedSource, replenishWaves, dynamicWaveSize, backlogSkipReason } from './wave-schedule.mjs';
-import { approvePulsarTransfer, revisePulsarTransfer, DYNAMO_REVISION_LIMIT, noteDynamoAsk, deferDynamoRetry, dynamoRetryDue, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
+import { approvePulsarTransfer, revisePulsarTransfer, DYNAMO_REVISION_LIMIT, DYNAMO_REJECT_HOLD_AFTER, DYNAMO_HOLD_RESUME_MINUTES, raceHoldOf, noteHoldProbe, holdProbeDue, holdExpiryDue, resumeHeldRace, recentApproveSignalIds, noteDynamoRetryScheduled, noteDynamoAsk, deferDynamoRetry, dynamoRetryDue, claimPulsar, noteDynamoError, conferPulsar, emptyPulsar, hammerPulsar, normalizePulsar, onboardPulsarSeats, isLocked as isPulsarLocked, openRiddleRace, passPulsar, settleLockouts, viewPulsar } from './pulsar.mjs';
 import { applyCardFields, loadLaneOwners } from './card-fields.mjs';
 import { closeGithubCards, createGithubCardReader, feedCardStates, githubCardRef, isActiveCard, resolvedCardState } from './card-reconcile.mjs';
 import { createArch1Launch, ARCH1_CANON, cardKeyOf } from './arch1-launch.mjs';
@@ -1243,6 +1243,16 @@ function dynamoRevisionLimit() {
   const n = Number.parseInt(String(process.env.DYNAMO_REVISION_LIMIT || ''), 10);
   return Number.isInteger(n) && n >= 1 && n <= 20 ? n : DYNAMO_REVISION_LIMIT;
 }
+// Reject-loop breaker: consecutive Dynamo REJECTs in one wave before the race is parked as held: dynamo (1..20, default 3).
+function dynamoRejectHoldAfter() {
+  const n = Number.parseInt(String(process.env.DYNAMO_REJECT_HOLD_AFTER || ''), 10);
+  return Number.isInteger(n) && n >= 1 && n <= 20 ? n : DYNAMO_REJECT_HOLD_AFTER;
+}
+// Self-expiry of a held race: minutes held before the board resumes by itself (default 30); doubles per hold in a wave, capped at 240.
+function dynamoHoldResumeMinutes() {
+  const n = Number.parseFloat(String(process.env.DYNAMO_HOLD_RESUME_MINUTES || ''));
+  return Number.isFinite(n) && n > 0 && n <= 1440 ? n : DYNAMO_HOLD_RESUME_MINUTES;
+}
 
 // Programmatic Dynamo MCP governance for one pending Pulsar transfer. evaluate_governance is listed under
 // "Governance (legacy)" in Dynamo's docs and the connector tags it @writes (each call stores a governance
@@ -1261,12 +1271,17 @@ async function evaluateDynamoGovernance(pending, state) {
   const row = state && state.table ? state.table[to] : null;
   const score = row && Number.isFinite(Number(row.score)) ? Number(row.score) : 0;
   const holder = state && state.holder && state.holder.seat ? String(state.holder.seat) : 'none';
+  const historical = recentApproveSignalIds(state, 5);
   const body = {
     tool_name: 'evaluate_governance',
     params: {
       proposalId: id,
-      proposalText: `Pulsar transfer ${id} (${kind}) for wave ${wave}: crown seat ${to} (from: ${from}, raceId: ${raceId}, score: ${score}, locked: false).`,
-      agentReviews: [`bifrost-board: verified wave=${wave}, holder=${holder}, seat=${to}, eligible=true, locked=false, kind=${kind}, raceId=${raceId}.`],
+      // The random transfer and race ids stay out of the text: Dynamo derives historical coherence from a hash of
+      // the text when no historicalSignalIds are sent, so ids in the text decided PASS or REJECT at random.
+      // proposalId still carries the transfer id.
+      proposalText: `Pulsar transfer (${kind}) for wave ${wave}: crown seat ${to} (from: ${from}, score: ${score}, locked: false).`,
+      agentReviews: [`bifrost-board: verified wave=${wave}, holder=${holder}, seat=${to}, eligible=true, locked=false, kind=${kind}.`],
+      ...(historical.length ? { historicalSignalIds: historical } : {}),
     },
   };
   let res;
@@ -1324,6 +1339,7 @@ async function settleDynamoMcp(now, wave, trigger = 'initial') {
   if (!verdict.ok) {
     pulsarState = noteDynamoError(pulsarState, { transferId: pending.id, error: verdict.error, status: verdict.status, now: dynamoCadenceNow() });
     pulsarState = deferDynamoRetry(pulsarState, { transferId: pending.id, now: dynamoCadenceNow() });
+    pulsarState = noteDynamoRetryScheduled(pulsarState, { transferId: pending.id, error: verdict.error, now: dynamoCadenceNow() });
     try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
     console.log('pulsar: dynamo mcp failed closed for ' + pending.id + ': ' + verdict.error);
     return { ok: false, status: 503, error: 'dynamo mcp governance unavailable; transfer stays pending', detail: verdict.error, transferId: pending.id };
@@ -1333,7 +1349,7 @@ async function settleDynamoMcp(now, wave, trigger = 'initial') {
     // revision limit vetoes it, or its wave closes (transfer_expired).
     const rv = revisePulsarTransfer(pulsarState, {
       transferId: pending.id, reason: verdict.reason, now: dynamoCadenceNow(), currentWave: currentBoardWave(),
-      by: 'dynamo-mcp', governance: verdict.governance, limit: dynamoRevisionLimit(),
+      by: 'dynamo-mcp', governance: verdict.governance, limit: dynamoRevisionLimit(), holdAfter: dynamoRejectHoldAfter(), holdResumeBaseMinutes: dynamoHoldResumeMinutes(),
     });
     if (!rv.ok) {
       if (rv.expired) { pulsarState = rv.state; try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); } }
@@ -1346,7 +1362,7 @@ async function settleDynamoMcp(now, wave, trigger = 'initial') {
   }
   const result = approvePulsarTransfer(pulsarState, {
     approve: verdict.approve, transferId: pending.id, reason: verdict.reason, now: dynamoCadenceNow(), currentWave: currentBoardWave(),
-    by: 'dynamo-mcp', governance: verdict.governance,
+    by: 'dynamo-mcp', governance: verdict.governance, holdAfter: dynamoRejectHoldAfter(), holdResumeBaseMinutes: dynamoHoldResumeMinutes(),
   });
   if (!result.ok) {
     // A transfer whose wave closed while the MCP answered is expired by approvePulsarTransfer; persist that.
@@ -1390,8 +1406,63 @@ async function runDynamoCadence() {
     return false;
   } finally { dynamoCadenceBusy = false; }
 }
+// Reject-loop breaker probe: while the race is held: dynamo, the board asks the external Dynamo MCP a governance
+// test ask at most once every 10 minutes, through the same call path and the dynamoMcpInFlight guard. A PASS
+// resumes the race (fresh Blastr Run, one wake to every seat). Anything else keeps it held. Every probe is a receipt.
+const HOLD_PROBE_KEY = 'hold-probe';
+let dynamoHoldProbeBusy = false;
+async function runDynamoHoldProbe() {
+  if (dynamoHoldProbeBusy || !dynamoVotes()) return false;
+  const now = dynamoCadenceNow();
+  if (!holdProbeDue(pulsarState, now)) return false;
+  if (dynamoMcpInFlight.has(HOLD_PROBE_KEY)) return false;
+  dynamoHoldProbeBusy = true;
+  dynamoMcpInFlight.add(HOLD_PROBE_KEY);
+  const hold = raceHoldOf(pulsarState);
+  const probe = { id: 'probe:' + String(hold.heldAt || '').replace(/[^0-9A-Za-z]/g, '') + ':' + ((Number.isInteger(hold.probes) ? hold.probes : 0) + 1), kind: 'race', wave: hold.wave || currentBoardWave() || '', to: 'probe', from: null, raceId: null };
+  let verdict;
+  try { verdict = await evaluateDynamoGovernance(probe, pulsarState); }
+  catch (e) { verdict = { ok: false, error: 'dynamo mcp probe error' }; }
+  finally { dynamoMcpInFlight.delete(HOLD_PROBE_KEY); }
+  try {
+    if (!raceHoldOf(pulsarState)) return false;
+    const at = dynamoCadenceNow();
+    pulsarState = noteHoldProbe(pulsarState, verdict.ok
+      ? { now: at, recommendation: verdict.recommendation, governance: verdict.governance }
+      : { now: at, error: verdict.error });
+    if (verdict.ok && verdict.recommendation === 'PASS') {
+      const resumed = resumeHeldRace(pulsarState, { now: at, currentWave: currentBoardWave(), by: 'dynamo-mcp', trigger: 'probe' });
+      if (resumed.ok) {
+        pulsarState = resumed.state;
+        console.log('pulsar: dynamo hold probe PASS; race resumed' + (resumed.race ? ' as ' + resumed.race.id : ''));
+      }
+    }
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
+    try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    return true;
+  } finally { dynamoHoldProbeBusy = false; }
+}
+
+// Self-expiry: a race held: dynamo resumes by itself at heldExpiresAt (30 min, doubling per hold in the wave, cap 240).
+let dynamoHoldExpiryBusy = false;
+function runDynamoHoldExpiry() {
+  if (dynamoHoldExpiryBusy) return false;
+  const now = dynamoCadenceNow();
+  if (!holdExpiryDue(pulsarState, now)) return false;
+  dynamoHoldExpiryBusy = true;
+  try {
+    const resumed = resumeHeldRace(pulsarState, { now, currentWave: currentBoardWave(), by: 'board', trigger: 'expiry', reason: 'hold expired' });
+    if (!resumed.ok) return false;
+    pulsarState = resumed.state;
+    try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); }
+    try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+    console.log('pulsar: hold expired; race resumed' + (resumed.race ? ' as ' + resumed.race.id : ''));
+    return true;
+  } finally { dynamoHoldExpiryBusy = false; }
+}
+
 const DYNAMO_CADENCE_TICK_MS = 5000;
-setInterval(() => { void runDynamoCadence(); }, DYNAMO_CADENCE_TICK_MS).unref();
+setInterval(() => { void runDynamoCadence(); runDynamoHoldExpiry(); void runDynamoHoldProbe(); }, DYNAMO_CADENCE_TICK_MS).unref();
 
 function syncPulsarBridge(now = Date.now()) {
   const detail = currentBoardWaveDetail();
@@ -5921,15 +5992,34 @@ async function handle(req, res) {
   }
   if ((p === '/pulsar' && m === 'POST') || p === '/pulsar/claim') {
     if (m !== 'POST') return json(req, res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
+    // The owner (ingest secret) may POST here only for {"action":"resume"}; checked after the body is read.
+    const pulsarOwner = p === '/pulsar' && ingestOwner(req);
     let who = '';
-    try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
-    if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    if (!pulsarOwner) {
+      try { who = await seatOf(req) || ''; } catch { return json(req, res, 503, { error: 'could not verify token, retry' }, { 'Retry-After': '30' }); }
+      if (!who) { req.resume(); return json(req, res, 401, { error: 'unauthorized' }); }
+    }
     let d;
     try { d = JSON.parse((await readBody(req, 4096)).toString('utf8')); }
     catch (e) { return json(req, res, e && e.code === 413 ? 413 : 400, { error: e && e.code === 413 ? 'too large' : 'invalid json' }); }
     if (!d || typeof d !== 'object') return json(req, res, 400, { error: 'invalid json' });
+    if (p === '/pulsar' && String(d.action || '').trim().toLowerCase() === 'resume') {
+      // Reject-loop breaker: resume a race held: dynamo. Owner (ingest secret) or the review seat only, as for hammer.
+      const owner = pulsarOwner;
+      const review = reviewSeat();
+      if (!owner && (!review || who !== review)) return json(req, res, 403, { error: 'resume is owner or review seat only' });
+      const at = dynamoCadenceNow();
+      const resumed = resumeHeldRace(pulsarState, { now: at, currentWave: currentBoardWave(), by: owner ? (ownerName() || 'owner') : who, trigger: 'manual' });
+      if (!resumed.ok) return json(req, res, resumed.status, { error: resumed.error });
+      pulsarState = resumed.state;
+      try { savePulsar(); } catch (e) { console.log('pulsar: save failed ' + ((e && e.code) || 'write')); return json(req, res, 500, { error: 'could not save pulsar' }); }
+      try { syncPulsarBridge(Date.now()); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }
+      const detail = currentBoardWaveDetail();
+      return json(req, res, 200, { ...viewPulsar(pulsarState, { now: Date.now(), currentWave: detail.wave, approver: pulsarApprover() }), cards: detail.cards });
+    }
+    if (pulsarOwner) return json(req, res, 403, { error: 'owner may only resume here' });
     if (p === '/pulsar' && String(d.action || '').trim().toLowerCase() !== 'claim') {
-      return json(req, res, 400, { error: 'action must be claim' });
+      return json(req, res, 400, { error: 'action must be claim or resume' });
     }
     const now = Date.now();
     try { syncPulsarBridge(now); } catch (e) { console.log('pulsar: bridge failed ' + ((e && e.message) || 'error')); }

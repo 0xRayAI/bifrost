@@ -48,7 +48,7 @@ export function nextMondayNineChicago(fromMs) {
 }
 
 export function emptyPulsar() {
-  return { holder: null, table: {}, history: [], lastConfer: null, race: null, pendingTransfer: null, algo: { last: null, next: null, epoch: 0 } };
+  return { holder: null, table: {}, history: [], lastConfer: null, race: null, pendingTransfer: null, algo: { last: null, next: null, epoch: 0 }, rejectStreak: null, raceHold: null, holdBackoff: null };
 }
 
 function clone(state) {
@@ -237,9 +237,9 @@ function makeRace(state, wave, now, { seed, riddle, generator } = {}) {
   };
 }
 
-function viewRace(race, holder, currentWave, pending) {
+function viewRace(race, holder, currentWave, pending, held = false) {
   if (!race || typeof race !== 'object' || !race.id || !race.wave) return null;
-  const open = !race.winner && !holder && !pending && (!currentWave || String(race.wave) === String(currentWave));
+  const open = !race.winner && !holder && !pending && !held && (!currentWave || String(race.wave) === String(currentWave));
   return {
     id: race.id,
     wave: race.wave,
@@ -399,8 +399,12 @@ export function viewPulsar(state, { now = Date.now(), currentWave = null, approv
     active: holderActive(next, currentWave),
     wave: currentWave,
     awaitingConfer: !!(next.holder && !holderActive(next, currentWave)),
-    race: viewRace(next.race, next.holder, currentWave, pendingOf(next)),
+    race: viewRace(next.race, next.holder, currentWave, pendingOf(next), !!raceHoldOf(next)),
     pendingTransfer: viewPending(pendingOf(next)),
+    // Dynamo reject-loop breaker: a race parked after consecutive REJECTs.
+    held: raceHoldOf(next) ? 'dynamo' : null,
+    ...(raceHoldOf(next) ? { heldAt: next.raceHold.heldAt || null, heldReason: next.raceHold.reason || null, heldWave: next.raceHold.wave || null, heldRejects: next.raceHold.rejects ?? null, heldLastTransferId: next.raceHold.lastTransferId || null, heldLastProbeAt: next.raceHold.lastProbeAt || null, heldExpiresAt: next.raceHold.expiresAt || null, heldResumeAfterMinutes: next.raceHold.resumeAfterMinutes ?? null, holdsInWave: next.raceHold.holdsInWave ?? null } : {}),
+    rejectStreak: streakOf(next, currentWave),
     ...(approver ? { approver } : {}),
     order,
     next: order.length ? order[0].seat : null,
@@ -423,6 +427,8 @@ export function openRiddleRace(state, { now = Date.now(), currentWave = null, se
   if (next.holder || !currentWave) return { changed: !!expired, state: next, race: next.race || null };
   // A transfer awaiting Dynamo's vote holds the board: no fresh Blastr Run until Dynamo decides.
   if (pendingOf(next)) return { changed: !!expired, state: next, race: next.race || null };
+  // Reject-loop breaker: a race held after consecutive Dynamo REJECTs stays parked until it is resumed.
+  if (raceHoldOf(next)) return { changed: !!expired, state: next, race: next.race || null };
   const w = String(currentWave);
   if (next.race && !next.race.winner && String(next.race.wave) === w) {
     return { changed: !!expired, state: next, race: next.race };
@@ -462,6 +468,9 @@ export function claimPulsar(state, { seat, answer, raceId = '', now = Date.now()
   }
   if (pendingOf(next)) {
     return { ok: false, status: 409, error: 'transfer awaiting dynamo approval', state: next };
+  }
+  if (raceHoldOf(next)) {
+    return { ok: false, status: 409, error: 'race held: dynamo', state: next };
   }
   if (!next.race) {
     return { ok: false, status: 409, error: 'no open riddle race', state: next };
@@ -566,7 +575,7 @@ export function conferPulsar(state, { verdict, now = Date.now(), currentWave = n
   next.lastConfer = { seat, verdict: v, wave: heldWave, at: iso(now), hammerUsed: false, picked: null };
   // #208: Never auto-assign by score on confer. Open a fresh riddle race if a wave is open.
   let race = null;
-  if (currentWave) {
+  if (currentWave && !raceHoldOf(next)) {
     race = makeRace(next, String(currentWave), now, { seed, riddle, generator });
     next.race = race;
   } else {
@@ -611,9 +620,13 @@ export const DYNAMO_REVISION_RETRY_MS = 2 * 60 * 1000;
  */
 export function dynamoRetryDueAt(pending) {
   if (!pending || typeof pending !== 'object' || pending.status !== 'pending_dynamo') return null;
-  if (!(Number.isInteger(pending.revisions) && pending.revisions > 0)) return null;
   const stored = typeof pending.nextRetryAt === 'string' ? Date.parse(pending.nextRetryAt) : NaN;
   if (Number.isFinite(stored)) return stored;
+  if (!(Number.isInteger(pending.revisions) && pending.revisions > 0)) {
+    // A first ask that failed closed (or never finished) is retried by the board 2 minutes after the proposal.
+    const proposed = typeof pending.proposedAt === 'string' ? Date.parse(pending.proposedAt) : NaN;
+    return Number.isFinite(proposed) ? proposed + DYNAMO_REVISION_RETRY_MS : null;
+  }
   const revised = typeof pending.revisedAt === 'string' ? Date.parse(pending.revisedAt) : NaN;
   return Number.isFinite(revised) ? revised + DYNAMO_REVISION_RETRY_MS : null;
 }
@@ -651,7 +664,6 @@ export function deferDynamoRetry(state, { transferId = '', now = Date.now(), ret
   const next = clone(state);
   const pending = pendingOf(next);
   if (!pending || (transferId && String(transferId) !== pending.id)) return next;
-  if (!(Number.isInteger(pending.revisions) && pending.revisions > 0)) return next;
   pending.nextRetryAt = iso(now + retryMs);
   return next;
 }
@@ -665,6 +677,21 @@ function compactGovernance(g) {
   if (typeof g.confidence === 'number' && Number.isFinite(g.confidence)) out.confidence = g.confidence;
   if (typeof g.resonanceScore === 'number' && Number.isFinite(g.resonanceScore)) out.resonanceScore = g.resonanceScore;
   return Object.keys(out).length ? out : null;
+}
+
+/** Receipt: a Dynamo MCP ask failed closed and the board scheduled its own retry, so the transfer never waits on a manual retry. */
+export function noteDynamoRetryScheduled(state, { transferId = '', error = '', now = Date.now() } = {}) {
+  const next = clone(state);
+  const pending = pendingOf(next);
+  if (!pending || (transferId && String(transferId) !== pending.id)) return next;
+  const at = typeof pending.nextRetryAt === 'string' ? pending.nextRetryAt : null;
+  note(next, {
+    kind: 'dynamo_retry', transferId: pending.id, transferKind: pending.kind === 'pass' ? 'pass' : 'race', seat: pending.to,
+    wave: pending.wave, raceId: pending.raceId || null, trigger: 'error', nextRetryAt: at,
+    reason: ('retry scheduled after dynamo mcp error (' + String(error || 'dynamo mcp error') + '): next ask at ' + (at || 'unknown')).slice(0, 200),
+    at: iso(now),
+  });
+  return next;
 }
 
 /**
@@ -681,11 +708,137 @@ export function noteDynamoError(state, { transferId = '', error = '', status = n
 }
 
 /**
+ * Dynamo reject-loop circuit breaker: consecutive Dynamo REJECT verdicts on Blastr Run wins in one wave.
+ * A REJECT, or the NEEDS_REVISION verdict that reaches the revision limit, counts as one. Any other decided
+ * outcome (PASS, or NEEDS_REVISION below the limit) resets the count. At the threshold (DYNAMO_REJECT_HOLD_AFTER,
+ * default 3) the board stops reopening and parks the race as held: dynamo until an owner or the review seat
+ * resumes it, or a Dynamo MCP probe answers PASS.
+ */
+export const DYNAMO_REJECT_HOLD_AFTER = 3;
+export const DYNAMO_HOLD_PROBE_MS = 10 * 60 * 1000;
+
+export function raceHoldOf(state) {
+  const h = state && state.raceHold;
+  return h && typeof h === 'object' && h.held === 'dynamo' ? h : null;
+}
+
+function streakOf(state, wave) {
+  const s = state && state.rejectStreak;
+  if (!s || typeof s !== 'object' || !Number.isInteger(s.count) || s.count <= 0) return 0;
+  if (wave && s.wave && String(s.wave) !== String(wave)) return 0;
+  return s.count;
+}
+
+function resetRejectStreak(state) {
+  state.rejectStreak = null;
+}
+
+/** Count one Dynamo REJECT on a race win. Returns the new consecutive count for the wave. */
+function countReject(state, wave, transferId) {
+  const n = streakOf(state, wave) + 1;
+  state.rejectStreak = { wave: wave ? String(wave) : null, count: n, lastTransferId: transferId || null };
+  return n;
+}
+
+/** Probe bookkeeping: record that the board asked the Dynamo MCP a held-race probe at now. */
+export function noteHoldProbe(state, { now = Date.now(), recommendation = null, error = '', governance = null } = {}) {
+  const next = clone(state);
+  const hold = raceHoldOf(next);
+  if (!hold) return next;
+  hold.lastProbeAt = iso(now);
+  hold.probes = (Number.isInteger(hold.probes) ? hold.probes : 0) + 1;
+  const proof = compactGovernance(governance);
+  note(next, {
+    kind: 'dynamo_probe', held: 'dynamo', wave: hold.wave || null, transferId: hold.lastTransferId || null,
+    recommendation: recommendation || null, probe: hold.probes,
+    reason: (recommendation ? 'held-race probe: dynamo mcp ' + recommendation : 'held-race probe failed closed: ' + (error || 'dynamo mcp error')).slice(0, 200),
+    at: iso(now), ...(proof ? { governance: proof } : {}),
+  });
+  return next;
+}
+
+/** True when the race is held and the next Dynamo MCP probe is due (at most one per DYNAMO_HOLD_PROBE_MS). */
+export function holdProbeDue(state, now = Date.now(), everyMs = DYNAMO_HOLD_PROBE_MS) {
+  const hold = raceHoldOf(state);
+  if (!hold) return false;
+  const last = Date.parse(hold.lastProbeAt || hold.heldAt || '');
+  return !Number.isFinite(last) || now - last >= everyMs;
+}
+
+/**
+ * Resume a held race: clears the hold and the reject count, writes race_resumed, and opens a fresh Blastr Run
+ * with a new riddle when a wave is open and nobody holds the pulsar.
+ */
+export function resumeHeldRace(state, { now = Date.now(), currentWave = null, by = '', trigger = 'manual', reason = '', seed, riddle, generator } = {}) {
+  const next = clone(state);
+  settleLockouts(next, now);
+  const hold = raceHoldOf(next);
+  if (!hold) return { ok: false, status: 409, error: 'race is not held', state: next };
+  next.raceHold = null;
+  resetRejectStreak(next);
+  let race = null;
+  if (currentWave && !next.holder && !pendingOf(next)) {
+    next.race = null;
+    race = makeRace(next, String(currentWave), now, { seed, riddle, generator });
+    next.race = race;
+  }
+  note(next, {
+    kind: 'race_resumed', held: 'dynamo', wave: currentWave ? String(currentWave) : (hold.wave || null), heldWave: hold.wave || null,
+    by: by || null, trigger, rejects: Number.isInteger(hold.rejects) ? hold.rejects : null, transferId: hold.lastTransferId || null,
+    raceId: race ? race.id : null,
+    reason: (reason ? reason + ': ' : '') + ('race resumed by ' + (by || trigger) + ' (' + trigger + '); fresh Blastr Run ' + (race ? race.id : 'none')).slice(0, 200),
+    at: iso(now),
+  });
+  if (race) note(next, { kind: 'race_open', id: race.id, wave: race.wave, reason: 'resume after race held: dynamo', at: iso(now) });
+  return { ok: true, status: 200, state: next, race };
+}
+
+
+/**
+ * Self-expiry of a held race: after DYNAMO_HOLD_RESUME_MINUTES (default 30) held, the board resumes by itself.
+ * Each further hold in the same wave doubles the wait (30, 60, 120), capped at 240 minutes.
+ */
+export const DYNAMO_HOLD_RESUME_MINUTES = 30;
+export const DYNAMO_HOLD_RESUME_CAP_MINUTES = 240;
+
+export function holdResumeMinutes(holds, base = DYNAMO_HOLD_RESUME_MINUTES) {
+  const b = Number.isFinite(base) && base > 0 ? base : DYNAMO_HOLD_RESUME_MINUTES;
+  const n = Number.isInteger(holds) && holds > 0 ? holds : 1;
+  return Math.min(DYNAMO_HOLD_RESUME_CAP_MINUTES, b * Math.pow(2, n - 1));
+}
+
+/** Epoch ms when a held race resumes by itself, or null when not held. */
+export function holdExpiresAt(state) {
+  const hold = raceHoldOf(state);
+  if (!hold) return null;
+  const t = Date.parse(hold.expiresAt || '');
+  return Number.isFinite(t) ? t : null;
+}
+
+export function holdExpiryDue(state, now = Date.now()) {
+  const t = holdExpiresAt(state);
+  return t != null && now >= t;
+}
+
+/** governanceIsotopeIds of the most recent dynamo_approve receipts, newest first, up to max, non-null only. */
+export function recentApproveSignalIds(state, max = 5) {
+  const hist = state && Array.isArray(state.history) ? state.history : [];
+  const out = [];
+  for (let i = hist.length - 1; i >= 0 && out.length < max; i--) {
+    const h = hist[i];
+    if (!h || h.kind !== 'dynamo_approve') continue;
+    const id = h.governance && typeof h.governance.governanceIsotopeId === 'string' ? h.governance.governanceIsotopeId : '';
+    if (id) out.push(id);
+  }
+  return out;
+}
+
+/**
  * Blaze 2026-12-28: Dynamo's external vote decides every pending Pulsar transfer (Blastr Run win or pass).
  * approve true: holder = pending.to, pending cleared, hidden algorithm rotated for the next Blastr Run.
  * approve false: holder unchanged, veto recorded; a rejected race win rotates the algorithm and opens a fresh Blastr Run.
  */
-export function approvePulsarTransfer(state, { approve, transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', governance = null, seed, riddle, generator } = {}) {
+export function approvePulsarTransfer(state, { approve, transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', governance = null, seed, riddle, generator, holdAfter = DYNAMO_REJECT_HOLD_AFTER, holdResumeBaseMinutes = DYNAMO_HOLD_RESUME_MINUTES } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   if (typeof approve !== 'boolean') return { ok: false, status: 400, error: 'approve must be true or false', state: next };
@@ -704,22 +857,36 @@ export function approvePulsarTransfer(state, { approve, transferId = '', reason 
     give(next, pending.to, pending.wave, now);
     if (kind === 'pass' && next.race && !next.race.winner) next.race = null;
     rotateAlgo(next);
+    resetRejectStreak(next);
     note(next, { ...base, kind: 'dynamo_approve' });
     return { ok: true, status: 200, state: next, approved: true, transfer: viewPending(pending) };
   }
   note(next, { ...base, kind: 'dynamo_veto' });
   let race = null;
+  let held = false;
   if (kind === 'race') {
     rotateAlgo(next);
     next.race = null;
     const w = currentWave ? String(currentWave) : pending.wave;
-    if (w && !next.holder) {
+    // Reject-loop breaker: count this REJECT; at the threshold park the race instead of reopening it.
+    const rejects = countReject(next, w, pending.id);
+    const cap = Number.isInteger(holdAfter) && holdAfter > 0 ? holdAfter : DYNAMO_REJECT_HOLD_AFTER;
+    if (rejects >= cap) {
+      held = true;
+      const prevHolds = next.holdBackoff && next.holdBackoff.wave === (w || null) && Number.isInteger(next.holdBackoff.holds) ? next.holdBackoff.holds : 0;
+      const holds = prevHolds + 1;
+      next.holdBackoff = { wave: w || null, holds };
+      const resumeMinutes = holdResumeMinutes(holds, holdResumeBaseMinutes);
+      const holdReason = (rejects + ' consecutive dynamo REJECT verdicts in wave ' + (w || 'none') + '; last ' + pending.id + (why ? ': ' + why : '')).slice(0, 200);
+      next.raceHold = { held: 'dynamo', heldAt: iso(now), reason: holdReason, wave: w || null, rejects, lastTransferId: pending.id, lastProbeAt: null, probes: 0, holdsInWave: holds, resumeAfterMinutes: resumeMinutes, expiresAt: iso(now + resumeMinutes * 60 * 1000) };
+      note(next, { kind: 'race_held', held: 'dynamo', wave: w || null, rejects, threshold: cap, transferId: pending.id, seat: pending.to, raceId: pending.raceId || null, holdsInWave: holds, resumeAfterMinutes: resumeMinutes, expiresAt: next.raceHold.expiresAt, reason: (holdReason + '; self-resume at ' + next.raceHold.expiresAt + ' (' + resumeMinutes + ' min) unless a Dynamo probe passes first').slice(0, 300), at: iso(now) });
+    } else if (w && !next.holder) {
       race = makeRace(next, w, now, { seed, riddle, generator });
       next.race = race;
       note(next, { kind: 'race_open', id: race.id, wave: w, transferId: pending.id, reason: ('reopen after dynamo veto of ' + pending.id + (why ? ': ' + why : '')).slice(0, 200), at: iso(now) });
     }
   }
-  return { ok: true, status: 200, state: next, approved: false, transfer: viewPending(pending), race };
+  return { ok: true, status: 200, state: next, approved: false, transfer: viewPending(pending), race, held };
 }
 
 /**
@@ -728,7 +895,7 @@ export function approvePulsarTransfer(state, { approve, transferId = '', reason 
  * The NEEDS_REVISION verdict that reaches the limit (default DYNAMO_REVISION_LIMIT) vetoes it as approve:false does.
  * Only REJECT is an immediate veto.
  */
-export function revisePulsarTransfer(state, { transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', governance = null, limit = DYNAMO_REVISION_LIMIT, seed, riddle, generator } = {}) {
+export function revisePulsarTransfer(state, { transferId = '', reason = '', now = Date.now(), currentWave = null, by = 'dynamo', governance = null, limit = DYNAMO_REVISION_LIMIT, seed, riddle, generator, holdAfter = DYNAMO_REJECT_HOLD_AFTER, holdResumeBaseMinutes = DYNAMO_HOLD_RESUME_MINUTES } = {}) {
   const next = clone(state);
   settleLockouts(next, now);
   const stale = expireStalePending(next, currentWave, now);
@@ -743,10 +910,12 @@ export function revisePulsarTransfer(state, { transferId = '', reason = '', now 
   if (n >= cap) {
     const veto = approvePulsarTransfer(next, {
       approve: false, transferId: pending.id, reason: ('needs_revision limit ' + n + '/' + cap + (why ? ': ' + why : '')).slice(0, 200),
-      now, currentWave, by, governance, seed, riddle, generator,
+      now, currentWave, by, governance, seed, riddle, generator, holdAfter, holdResumeBaseMinutes,
     });
     return { ...veto, pending: false, revisions: n, limit: cap };
   }
+  // Reject-loop breaker: NEEDS_REVISION below the limit is not a REJECT, so the consecutive count resets.
+  resetRejectStreak(next);
   pending.revisions = n;
   pending.revisedAt = iso(now);
   pending.nextRetryAt = iso(now + DYNAMO_REVISION_RETRY_MS);
@@ -905,6 +1074,24 @@ export function normalizePulsar(raw) {
     if (typeof pt.revisedAt === 'string' && pt.revisedAt) base.pendingTransfer.revisedAt = pt.revisedAt;
     if (typeof pt.nextRetryAt === 'string' && pt.nextRetryAt) base.pendingTransfer.nextRetryAt = pt.nextRetryAt;
   }
+  const rs = raw.rejectStreak;
+  if (rs && typeof rs === 'object' && Number.isInteger(rs.count) && rs.count > 0) {
+    base.rejectStreak = { wave: rs.wave ? String(rs.wave) : null, count: rs.count, lastTransferId: rs.lastTransferId ? String(rs.lastTransferId) : null };
+  }
+  const rh = raw.raceHold;
+  if (rh && typeof rh === 'object' && rh.held === 'dynamo') {
+    base.raceHold = {
+      held: 'dynamo', heldAt: typeof rh.heldAt === 'string' ? rh.heldAt : null, reason: typeof rh.reason === 'string' ? rh.reason.slice(0, 200) : null,
+      wave: rh.wave ? String(rh.wave) : null, rejects: Number.isInteger(rh.rejects) ? rh.rejects : null,
+      lastTransferId: rh.lastTransferId ? String(rh.lastTransferId) : null, lastProbeAt: typeof rh.lastProbeAt === 'string' ? rh.lastProbeAt : null,
+      probes: Number.isInteger(rh.probes) ? rh.probes : 0,
+      holdsInWave: Number.isInteger(rh.holdsInWave) ? rh.holdsInWave : 1,
+      resumeAfterMinutes: Number.isFinite(rh.resumeAfterMinutes) ? rh.resumeAfterMinutes : null,
+      expiresAt: typeof rh.expiresAt === 'string' ? rh.expiresAt : (typeof rh.heldAt === 'string' ? iso(Date.parse(rh.heldAt) + DYNAMO_HOLD_RESUME_MINUTES * 60 * 1000) : null),
+    };
+  }
+  const hb = raw.holdBackoff;
+  if (hb && typeof hb === 'object' && Number.isInteger(hb.holds) && hb.holds > 0) base.holdBackoff = { wave: hb.wave ? String(hb.wave) : null, holds: hb.holds };
   if (raw.algo && typeof raw.algo === 'object') {
     base.algo = {
       last: Number.isInteger(raw.algo.last) ? raw.algo.last : null,
