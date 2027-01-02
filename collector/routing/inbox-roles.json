@@ -104,6 +104,14 @@
         "lookout",
         "lookout0x"
       ]
+    },
+    "bity": {
+      "login": null,
+      "aliases": [
+        "Bity",
+        "bity"
+      ],
+      "_note": "Bity is the lead of Blaze's personal assistant fleet (Blaze SC account)."
     }
   },
   "_note_routing": "The routing map: each seat once, with its real GitHub login (App seats as their bot login, people by handle; null = no GitHub login, reached in the inner loop only) and its nicknames as aliases. burst-live resolves every login against GitHub at startup and on each audit, refuses an unresolved entry and flags it on the board; GET /routing serves it read-only. Look a login up there before you @-mention anyone, never from memory. Logins verified against the GitHub users API on 2026-10-14: forge0x1[bot], critic0x[bot], herald0x[bot], arch10x[bot] exist; blinky has no App login found (null).",
@@ -267,6 +275,12 @@
         "@lookout0x"
       ],
       "reason": "ask for lookout"
+    },
+    "bity": {
+      "needles": [
+        "@bity"
+      ],
+      "reason": "ask for bity"
     }
   },
   "pr_heads": {

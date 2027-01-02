@@ -113,5 +113,48 @@ class SoundRoster1558(unittest.TestCase):
         self.assertIn("sound", roles.get("routing", {}))
 
 
+    def test_bity_aliases_and_cards_route_to_bity(self):
+        entry = self.roles["routing"]["bity"]
+        self.assertIsNone(entry["login"])
+        self.assertEqual(entry["aliases"], ["Bity", "bity"])
+        roster = json.loads((FEED / "fleet-roster.json").read_text())
+        self.assertIn("bity", roster["seats"])
+        self.assertIn("bity", roster["roles"])
+        cases = []
+        for alias in entry["aliases"]:
+            self.assertEqual(inbox_pass.alias_seat(alias, self.roles), "bity")
+            self.assertEqual(live_packet.next_owner_seat(alias), "bity")
+            cases.extend([
+                f"Request.\n\nraci: R={alias} A=Blaze\n",
+                f"Request.\n\nraci: R={alias} A=Blaze\n\n- next owner: {alias}\n",
+            ])
+            packet = {
+                "id": "0xRayAI/xray#1699:packet", "t_ct": "2026-12-27T12:00:00-06:00",
+                "from": "critic", "actor": "critic0x[bot]", "kind": "packet",
+                "label": "handoff", "repo": REPO, "number": 1699,
+                "packet": {"next owner": alias},
+            }
+            self.assertEqual(
+                [(l.get("seat"), l.get("reason")) for l in inbox_pass._direct_all(packet, self.roles)],
+                [("bity", "packet next owner")],
+            )
+        kept = self.ingest([issue(1700 + i, "htafolla", body) for i, body in enumerate(cases)])
+        cards = self.cards(kept)
+        for i, body in enumerate(cases):
+            n = 1700 + i
+            with self.subTest(body=body):
+                event = next(e for e in kept if e["id"] == f"{REPO}!{n}:open")
+                seats = [seat for seat, _ in self.routes(event)]
+                self.assertIn("bity", seats, self.routes(event))
+                self.assertNotIn("blinky", seats, self.routes(event))
+                self.assertEqual(cards[n]["owner"], "bity")
+        script = (
+            "import { packetSeat } from " + json.dumps((APP / "wake-filter.mjs").as_uri()) + ";"
+            "console.log(JSON.stringify([packetSeat('Bity'), packetSeat('bity')]));"
+        )
+        out = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(out.stdout), ["bity", "bity"])
+
+
 if __name__ == "__main__":
     unittest.main()

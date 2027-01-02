@@ -1295,6 +1295,14 @@ footer a { color: var(--foot); }
     try { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); } catch (e) { return ''; }
   }
   function paintSeatColors() {
+    var themes = fleetSpec.layout && fleetSpec.layout.theme_colors;
+    if (themes) {
+      var theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      var themed = themes[theme] || {};
+      Object.keys(themed).forEach(function (k) {
+        if (Array.isArray(themed[k]) && themed[k].length >= 3) L.COLOR[k] = themed[k].slice(0, 3);
+      });
+    }
     Object.keys(L.COLOR).forEach(function (k) {
       var raw = cssVar('--seat-' + String(k).toLowerCase().replace(/\./g, '-'));
       if (!raw) return;

@@ -13,7 +13,8 @@
     "doodle",
     "arch1",
     "voice",
-    "lookout"
+    "lookout",
+    "bity"
   ],
   "board": [
     "blinky",
@@ -50,6 +51,7 @@
     "herald": "outreach",
     "voice": "voice",
     "lookout": "lookout",
+    "bity": "personal assistant fleet lead",
     "sound": "sound engineer",
     "video": "video engineer",
     "doodle": "vector doodle & avatar engineer"

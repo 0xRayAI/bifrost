@@ -271,6 +271,12 @@ export function loadFleetFace({ env = process.env, root, owner = '' } = {}) {
     layout: {
       sats: cleanPoints(layout.sats),
       colors: cleanColors(layout.colors),
+      ...(layout.theme_colors && typeof layout.theme_colors === 'object' ? {
+        theme_colors: {
+          dark: cleanColors(layout.theme_colors.dark),
+          light: cleanColors(layout.theme_colors.light),
+        },
+      } : {}),
       labels: cleanLabels(layout.labels),
     },
   };
