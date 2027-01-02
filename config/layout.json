@@ -13,7 +13,8 @@
     "arch1": "Arch1",
     "CloudAgents": "Cloud agents",
     "lookout": "Lookout",
-    "rivet": "Rivet"
+    "rivet": "Rivet",
+    "bity": "Bity"
   },
   "colors": {
     "blinky": [88, 210, 180],
@@ -26,7 +27,12 @@
     "arch1": [255, 120, 100],
     "Blaze": [255, 120, 60],
     "lookout": [150, 200, 255],
-    "rivet": [255, 180, 100]
+    "rivet": [255, 180, 100],
+    "bity": [255, 75, 20]
+  },
+  "theme_colors": {
+    "dark": { "bity": [255, 75, 20] },
+    "light": { "bity": [140, 55, 0] }
   },
   "sats": {
     "GitHub": [460, 200],
@@ -43,7 +49,9 @@
     "blinky": [148, 125],
     "critic": [280, 70],
     "lookout": [820, 80],
-    "rivet": [820, 320]
+    "rivet": [820, 320],
+    "voice": [217, 118],
+    "bity": [600, 200]
   },
   "glyphs": {
     "lookout": "🔭",

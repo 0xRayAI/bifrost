@@ -82,7 +82,7 @@ test('the committed roster is this deploy, and the page sources do not repeat a 
   assert.equal(face.roles.review, 'critic');
   assert.deepEqual(face.station, ['forge', 'critic', 'blinky', 'arch1']);
   assert.equal(face.spec.wordmark, true);
-  assert.deepEqual(face.spec.avatars, ['blinky', 'critic', 'forge', 'near', 'nibbler', 'herald', 'arch1', 'voice', 'lookout']);
+  assert.deepEqual(face.spec.avatars, ['blinky', 'critic', 'forge', 'near', 'nibbler', 'herald', 'arch1', 'voice', 'lookout', 'bity']);
   assert.equal(roster.roles.nibbler, 'internal reporter');
   assert.equal(face.spec.glyphs.lookout, '🔭');
   assert.equal(face.spec.glyphs.rivet, '🔩');
@@ -276,5 +276,52 @@ test('GET /healthz for the committed roster keeps that seat list and the arch1 f
   } finally {
     await stop(srv.child);
     fs.rmSync(data, { recursive: true, force: true });
+  }
+});
+
+
+test('Bity has a distinct accessible color in both themes and a separate mesh position', () => {
+  const face = loadFleetFace({ root: APP, env: {}, owner: 'Blaze' });
+  const html = fs.readFileSync(path.join(APP, 'public', 'index.html'), 'utf8');
+  const L = { SATS: {}, COLOR: {}, LABEL: {}, SUB: {}, SQUARE: {}, GLYPH: {}, EDGES: [], AGENTS: [], SEAT_NAMES: [], NODE_KEY: {} };
+  new Function('window', fs.readFileSync(path.join(APP, 'public', 'site-config.js'), 'utf8'))({ LiveMesh: L, FLEET_SPEC: face.spec });
+  assert.equal(L.LABEL.bity, 'Bity');
+  assert.deepEqual(L.SATS.bity, [600, 200]);
+  assert.deepEqual(L.SATS.voice, [217, 118]);
+  for (const [name, p] of Object.entries(L.SATS)) {
+    if (name !== 'bity') assert.ok(Math.hypot(p[0] - L.SATS.bity[0], p[1] - L.SATS.bity[1]) >= 80, 'Bity covers ' + name);
+  }
+  const avatar = fs.readFileSync(path.join(APP, 'config', 'avatars', 'bity.png'));
+  assert.equal(avatar.readUInt32BE(16), 96);
+  assert.equal(avatar.readUInt32BE(20), 96);
+
+  const source = html.slice(html.indexOf('  function paintSeatColors() {'), html.indexOf('  paintSeatColors();'));
+  const document = { documentElement: { theme: 'dark', getAttribute() { return this.theme; } } };
+  const paint = new Function('L', 'fleetSpec', 'document', 'cssVar', source + '\nreturn paintSeatColors;')(L, face.spec, document, () => '');
+  const linear = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  const lum = c => c.map(linear).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+  const blocks = {
+    dark: html.slice(html.indexOf(':root, [data-theme="dark"] {'), html.indexOf('[data-theme="light"] {')),
+    light: html.slice(html.indexOf('\n[data-theme="light"] {'), html.indexOf('@media (prefers-color-scheme: light)')),
+  };
+  const base = { ...L.COLOR };
+  for (const theme of ['dark', 'light', 'dark']) {
+    document.documentElement.theme = theme;
+    paint();
+    const c = L.COLOR.bity;
+    assert.deepEqual(c, face.spec.layout.theme_colors[theme].bity);
+    for (const [name, other] of Object.entries(base)) {
+      if (name === 'bity') continue;
+      assert.notDeepEqual(c, other, theme + ' color matches ' + name);
+      assert.deepEqual(L.COLOR[name], other);
+    }
+    for (const token of ['bg', 'panel', 'card', 'plate', 'node-fill', 'label-fill']) {
+      const m = blocks[theme].match(new RegExp('--' + token + ':\\s*(#[0-9a-fA-F]{6})'));
+      assert.ok(m, theme + ' ' + token);
+      const ratio = contrast(c, hex(m[1]));
+      assert.ok(ratio >= 4.5, theme + ' Bity on --' + token + ': ' + ratio.toFixed(2));
+    }
   }
 });
